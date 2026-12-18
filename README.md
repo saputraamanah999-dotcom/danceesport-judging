@@ -221,10 +221,26 @@ empat ronde, kuota, multi-dansa maks 5, toggle nama, edit skor admin (dengan ala
 └── public/                    # manifest, sw.js, icons
 ```
 
-## 16. Troubleshooting
+## 16. Deploy ke Vercel (SUDAH AKTIF)
+
+- **Repo GitHub**: `saputraamanah999-dotcom/danceesport-judging` (branch `main`) — setiap push otomatis di-build & deploy Vercel.
+- **URL produksi**: `https://danceesport-judging.vercel.app`
+- **Env**: sudah terbawa lewat `.env.production` yang di-commit (config Firebase web bersifat publik & dilindungi rules). Bisa ditimpa kapan saja di Vercel → Project → Settings → Environment Variables.
+
+**Dua langkah WAJIB di dashboard (sekali):**
+
+1. **Matikan Deployment Protection (SSO)** — tanpa ini pengunjung dialihkan ke login Vercel dan tablet juri tidak bisa masuk:
+   - Vercel → Project `danceesport-judging` → **Settings → Deployment Protection** → matikan **SSO Protection** (juga Standard Protection bila ada).
+2. **Daftarkan domain ke Firebase Auth**:
+   - Firebase Console → Authentication → Settings → **Authorized domains** → Add domain → `danceesport-judging.vercel.app`.
+
+> Catatan: di akun Vercel ini ada 3 proyek kembar (`danceesport-judging`, `danceesport-judgingg`, `danceesportt-judgingg`) yang semuanya terhubung ke repo yang sama. Cukup pertahankan **`danceesport-judging`**; hapus dua lainnya (Settings → General → Delete Project) agar build minutes tidak terbuang.
+
+## 17. Troubleshooting
 
 | Gejala | Solusi |
 | --- | --- |
+| Buka URL Vercel → 404 / minta login Vercel | Deployment Protection (SSO) masih aktif — matikan di Settings → Deployment Protection (lihat bagian 16) |
 | `permission-denied` saat login operator | Jalankan `npm run setup`, lalu `npm run deploy:firebase`; pastikan akun ada di `admins` |
 | Juri tidak bisa masuk | PIN salah / juri nonaktif / rules belum di-deploy |
 | Data tidak muncul realtime | Cek chip koneksi; pastikan Internet; Firestore persistent cache akan menyambung ulang sendiri |
