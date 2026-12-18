@@ -3,7 +3,9 @@
 /**
  * Tablet Juri — tahan banting.
  * Autosave per ketukan (debounce ~300 ms) + cadangan IndexedDB, pemulihan otomatis,
- * indikator simpan, kirim yang mengunci suara, multi-dansa, wake lock, layar penuh.
+ * indikator simpan, kirim yang mengunci suara, multi-dance, wake lock, layar penuh.
+ * V2: deteksi pengambilalihan sesi (judgeSlots), master dance per event (hanya dance
+ * aktif), dan pembatasan kategori tugas juri (operator menentukan kategori per juri).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { doc } from "firebase/firestore";
@@ -11,12 +13,12 @@ import { onAuthStateChanged } from "firebase/auth";
 import { getAuthClient, getDb, isClient } from "@/lib/firebase";
 import { useLiveDoc } from "@/lib/useLiveQuery";
 import { EventProvider, useEventData } from "@/lib/eventContext";
-import { backupDraft, clearBackup, restoreDraft, saveDraft, submitVote, heartbeat, endSession, type DraftData } from "@/lib/judgeActions";
+import { backupDraft, clearBackup, restoreDraft, saveDraft, submitVote, heartbeat, endSession, judgeAllowedCategories, type DraftData } from "@/lib/judgeActions";
 import { useToast } from "@/components/Toast";
 import { useModal } from "@/components/Modal";
 import { SyncChip } from "@/components/SyncChip";
 import { useFullscreen, useWakeLock } from "@/hooks/useWakeLock";
-import type { JudgeSessionDoc } from "@/lib/types";
+import type { JudgeDoc, JudgeSessionDoc, WithId } from "@/lib/types";
 
 interface Props {
   eventId: string;
@@ -33,13 +35,13 @@ export default function JudgeTablet({ eventId, judgeId, judgeName }: Props) {
 }
 
 function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
-  const { event, categories, participants, rounds, votes, drafts, activeCategory, activeRound, eventLoading } = useEventData();
+  const { event, categories, participants, rounds, votes, drafts, activeCategory, activeRound, eventLoading, judges, judgeSlot, eventDances } = useEventData();
   const toast = useToast();
   const modal = useModal();
   const { active: wakeActive, toggle: toggleWake } = useWakeLock();
   const { active: fsActive, toggle: toggleFs } = useFullscreen();
 
-  // UID anonim perangkat ini (dipakai untuk membaca sesi sendiri)
+  // UID anonim perangkat ini (dipakai untuk membaca sesi & slot sendiri)
   const [uid, setUid] = useState("");
   useEffect(() => {
     if (!isClient) return;
@@ -53,7 +55,25 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
   const sessionLQ = useLiveDoc<JudgeSessionDoc>(sessionDocRef);
   const needConfirm = sessionLQ.data ? sessionLQ.data.confirmed !== true : false;
 
-  const dances = activeCategory?.dances ?? [];
+  // ---- Pengambilalihan sesi: perangkat lain memegang slot nomor juri ini ----
+  const takenOver = !!(judgeSlot && uid && judgeSlot.uid && judgeSlot.uid !== uid);
+
+  // ---- Kategori tugas juri (operator mengatur per juri; kosong = semua) ----
+  const myJudge: WithId<JudgeDoc> | undefined = judges.find((j) => j.id === judgeId);
+  const allowedCats = judgeAllowedCategories(myJudge ?? null);
+  const notMyCategory = !!(activeCategory && allowedCats && !allowedCats.includes(activeCategory.id));
+
+  // Master dance per event: hanya dance AKTIF yang tampil; fallback ke dance kategori
+  const activeDanceCodes = useMemo(() => {
+    if (eventDances.length > 0) {
+      const set = new Set(eventDances.filter((d) => d.active !== false).map((d) => d.code));
+      const filtered = (activeCategory?.dances ?? []).filter((d) => set.has(d));
+      return filtered.length > 0 ? filtered : activeCategory?.dances ?? [];
+    }
+    return activeCategory?.dances ?? [];
+  }, [eventDances, activeCategory]);
+
+  const dances = activeDanceCodes;
   const [dance, setDance] = useState<string>("");
   const [showNames, setShowNames] = useState(true);
   const [recall, setRecall] = useState<Set<string>>(new Set());
@@ -157,7 +177,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
   }, [eventId]);
 
   const tapRecall = (bib: string) => {
-    if (locked || needConfirm) return;
+    if (locked || needConfirm || takenOver || notMyCategory) return;
     const next = new Set(recall);
     if (next.has(bib)) next.delete(bib);
     else {
@@ -173,7 +193,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
   };
 
   const tapRank = (bib: string) => {
-    if (locked || needConfirm) return;
+    if (locked || needConfirm || takenOver || notMyCategory) return;
     const next = { ...ranking };
     if (next[bib]) {
       delete next[bib];
@@ -189,7 +209,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
   };
 
   const clearDance = async () => {
-    if (locked || needConfirm) return;
+    if (locked || needConfirm || takenOver || notMyCategory) return;
     const ok = await modal.confirm({ title: "Kosongkan pilihan dansa ini?", danger: true, confirmLabel: "Kosongkan" });
     if (!ok) return;
     setRecall(new Set());
@@ -203,7 +223,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
   const canSubmit = isFinal ? sortedParts.length > 0 && rankedCount === sortedParts.length : true;
 
   const doSubmit = async () => {
-    if (locked || needConfirm || !roundId || !dance || !activeCategory) return;
+    if (locked || needConfirm || takenOver || notMyCategory || !roundId || !dance || !activeCategory) return;
     if (!canSubmit) {
       toast("warn", isFinal ? `Nomori semua peserta dulu (${rankedCount}/${sortedParts.length})` : "");
       return;
@@ -299,7 +319,17 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
 
       {/* Banner status */}
       <div className="mx-auto w-full max-w-3xl space-y-2 px-3 pt-3">
-        {needConfirm && (
+        {takenOver && (
+          <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm font-bold text-red-800">
+            Sesi diambil alih perangkat lain untuk nomor juri ini. Tablet ini tidak bisa menilai lagi — hubungi operator bila ini keliru.
+          </div>
+        )}
+        {notMyCategory && !takenOver && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-bold text-amber-800">
+            Kategori aktif ({activeCategory?.name}) bukan tugas Anda. Operator menetapkan kategori lain untuk juri ini — menunggu kategori tugas dibuka.
+          </div>
+        )}
+        {needConfirm && !takenOver && (
           <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-bold text-amber-800">
             Menunggu konfirmasi operator. Pilihan dinonaktifkan sampai sesi dikonfirmasi.
           </div>
@@ -330,7 +360,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
               <button
                 key={p.id}
                 onClick={() => (isFinal ? tapRank(p.bib) : tapRecall(p.bib))}
-                disabled={locked || needConfirm || roundClosed}
+                disabled={locked || needConfirm || roundClosed || takenOver || notMyCategory}
                 className={`flex min-h-[96px] flex-col items-center justify-center rounded-2xl border-[2.5px] px-2 py-3 transition active:scale-95 disabled:opacity-50 ${
                   picked ? "border-emerald-500 bg-emerald-50 text-emerald-800 shadow-md" : "border-slate-300 bg-white text-slate-700"
                 }`}
@@ -367,12 +397,12 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
             {saveState === "error" ? "Gagal menyimpan - dicoba ulang otomatis" : saveState === "saving" ? "Menyimpan..." : "Tersimpan"}
           </div>
           <div className="flex gap-2">
-            <button onClick={clearDance} disabled={locked || needConfirm || roundClosed} className="rounded-xl border border-slate-300 px-4 py-3 text-sm font-bold text-slate-700 disabled:opacity-40">
+            <button onClick={clearDance} disabled={locked || needConfirm || roundClosed || takenOver || notMyCategory} className="rounded-xl border border-slate-300 px-4 py-3 text-sm font-bold text-slate-700 disabled:opacity-40">
               Kosongkan
             </button>
             <button
               onClick={doSubmit}
-              disabled={locked || needConfirm || roundClosed || !canSubmit}
+              disabled={locked || needConfirm || roundClosed || takenOver || notMyCategory || !canSubmit}
               className="rounded-xl bg-brand-600 px-6 py-3 text-sm font-extrabold text-white shadow-lg hover:bg-brand-700 disabled:opacity-40"
             >
               {locked ? "Terkirim ✓" : "Kirim"}

@@ -1,13 +1,20 @@
 /**
- * Aksi juri: login (kode + nomor + PIN), heartbeat, autosave draft (debounce di UI),
- * cadangan IndexedDB untuk pemulihan, kirim suara (locked), akhiri sesi.
+ * Aksi juri: login DUA LANGKAH sesuai spesifikasi V2 bagian B.2 & G:
+ *   1) cari event berdasarkan KODE LOMBA -> tampilkan daftar nomor juri (tombol),
+ *   2) juri pilih nomor juri -> (PIN bila diaktifkan operator) -> MASUK.
+ * Tidak ada registrasi akun juri; identitas sesi = Firebase Anonymous Auth + slot sesi
+ * (judgeSlots/{judgeId}) sehingga satu nomor juri hanya aktif pada satu perangkat —
+ * pengambilalihan sesi yang aman, perangkat lama otomatis terkunci.
+ * Heartbeat, autosave draft (debounce di UI), cadangan IndexedDB, kirim suara (locked).
  */
 import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -16,6 +23,7 @@ import {
 } from "firebase/firestore";
 import { signInAnonymously } from "firebase/auth";
 import { getAuthClient, getDb } from "./firebase";
+import type { JudgeDoc, WithId } from "./types";
 
 export interface JudgeLoginResult {
   eventId: string;
@@ -24,7 +32,51 @@ export interface JudgeLoginResult {
   judgeName: string;
 }
 
-export async function loginJudge(input: { code: string; judgeNumber: number; pin: string }): Promise<JudgeLoginResult> {
+export interface JudgePick {
+  id: string;
+  order: number;
+  name: string;
+  active: boolean;
+}
+
+/**
+ * LANGKAH 1 — cari event berdasarkan kode lomba.
+ * Anonymous auth dilakukan di sini agar rules mengizinkan baca daftar juri.
+ * Mengembalikan info event + daftar nomor juri yang dibuat operator (urut nomor).
+ */
+export async function lookupEventByCode(
+  code: string
+): Promise<{ eventId: string; eventName: string; pinRequired: boolean; judges: JudgePick[] }> {
+  const db = getDb();
+  const auth = getAuthClient();
+  if (!auth.currentUser) {
+    await signInAnonymously(auth);
+  }
+  const clean = code.trim().toUpperCase();
+  if (!clean) throw new Error("Masukkan kode lomba terlebih dahulu");
+  const evSnap = await getDocs(query(collection(db, "events"), where("code", "==", clean), limit(1)));
+  if (evSnap.empty) throw new Error(`Kode lomba "${clean}" tidak ditemukan`);
+  const evDoc = evSnap.docs[0];
+  const ev = evDoc.data() as { name?: string; pinRequired?: boolean };
+  const jSnap = await getDocs(query(collection(db, "events", evDoc.id, "judges"), orderBy("order")));
+  const judges: JudgePick[] = jSnap.docs.map((d) => {
+    const j = d.data() as JudgeDoc;
+    return { id: d.id, order: j.order, name: j.name, active: j.active !== false };
+  });
+  return {
+    eventId: evDoc.id,
+    eventName: ev.name ?? clean,
+    pinRequired: ev.pinRequired === true,
+    judges,
+  };
+}
+
+/**
+ * LANGKAH 2 — masuk sebagai juri terpilih.
+ * PIN dikosongkan bila event memakai mode tanpa PIN (operator mengatur).
+ * Setelah validasi, slot sesi diambil alih oleh perangkat ini (judgeSlots/{judgeId}).
+ */
+export async function loginJudge(input: { eventId: string; judgeId: string; judgeOrder: number; pin: string }): Promise<JudgeLoginResult> {
   const db = getDb();
   const auth = getAuthClient();
   if (!auth.currentUser) {
@@ -33,37 +85,46 @@ export async function loginJudge(input: { code: string; judgeNumber: number; pin
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error("Gagal masuk anonim - coba lagi");
 
-  const code = input.code.trim().toUpperCase();
-  const evSnap = await getDocs(query(collection(db, "events"), where("code", "==", code), limit(1)));
-  if (evSnap.empty) throw new Error(`Kode lomba "${code}" tidak ditemukan`);
-  const evDoc = evSnap.docs[0];
-  const eventId = evDoc.id;
+  const evSnap = await getDoc(doc(db, "events", input.eventId));
+  if (!evSnap.exists()) throw new Error("Event tidak ditemukan");
+  const eventName = (evSnap.data() as { name?: string }).name ?? "";
 
-  const jSnap = await getDocs(query(collection(db, "events", eventId, "judges"), where("order", "==", input.judgeNumber), limit(1)));
-  if (jSnap.empty) throw new Error(`Juri nomor ${input.judgeNumber} tidak ditemukan pada lomba ini`);
-  const judgeDoc = jSnap.docs[0];
-  const judgeData = judgeDoc.data() as { name?: string; active?: boolean };
-  if (judgeData.active === false) throw new Error(`Juri nomor ${input.judgeNumber} sedang dinonaktifkan operator`);
+  const judgeRef = doc(db, "events", input.eventId, "judges", input.judgeId);
+  const judgeSnap = await getDoc(judgeRef);
+  if (!judgeSnap.exists()) throw new Error(`Juri nomor ${input.judgeOrder} tidak ditemukan pada lomba ini`);
+  const judgeData = judgeSnap.data() as { name?: string; active?: boolean };
+  if (judgeData.active === false) throw new Error(`Juri nomor ${input.judgeOrder} sedang dinonaktifkan operator`);
 
   try {
-    await setDoc(doc(db, "events", eventId, "judgeSessions", uid), {
-      judgeId: judgeDoc.id,
-      pin: input.pin.trim(),
+    await setDoc(doc(db, "events", input.eventId, "judgeSessions", uid), {
+      judgeId: judgeRef.id,
+      ...(input.pin ? { pin: input.pin.trim() } : {}),
       confirmed: false,
       createdAt: serverTimestamp(),
     });
   } catch {
-    throw new Error("PIN salah atau juri tidak aktif. Periksa PIN dari operator.");
+    throw new Error(
+      input.pin
+        ? "PIN salah atau juri tidak aktif. Periksa PIN dari operator."
+        : "Tidak bisa masuk: juri tidak aktif atau rules belum terpasang."
+    );
   }
 
+  // Slot sesi: perangkat ini mengambil alih nomor juri (perangkat lama terkunci otomatis).
+  await setDoc(
+    doc(db, "events", input.eventId, "judgeSlots", judgeRef.id),
+    { uid, at: serverTimestamp() },
+    { merge: true }
+  );
+
   // Tandai juri online saat login (heartbeat lanjutan hanya menyentuh sesi)
-  updateDoc(doc(db, "events", eventId, "judges", judgeDoc.id), { online: true, lastSeen: serverTimestamp() }).catch(() => undefined);
+  updateDoc(judgeRef, { online: true, lastSeen: serverTimestamp() }).catch(() => undefined);
 
   return {
-    eventId,
-    eventName: (evDoc.data() as { name?: string }).name ?? code,
-    judgeId: judgeDoc.id,
-    judgeName: judgeData.name ?? `Juri ${input.judgeNumber}`,
+    eventId: input.eventId,
+    eventName,
+    judgeId: judgeRef.id,
+    judgeName: judgeData.name ?? `Juri ${input.judgeOrder}`,
   };
 }
 
@@ -183,4 +244,12 @@ export async function clearBackup(eventId: string, roundId: string, judgeId: str
   } catch {
     /* abaikan */
   }
+}
+
+/** Daftar kategori yang boleh dinilai juri: array kosong/tidak ada = semua. */
+export function judgeAllowedCategories(j: WithId<JudgeDoc> | null | undefined): string[] | null {
+  if (!j) return null;
+  const list = (j as WithId<JudgeDoc>).allowedCategories;
+  if (!Array.isArray(list) || list.length === 0) return null;
+  return list;
 }

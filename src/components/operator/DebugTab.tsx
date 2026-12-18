@@ -31,7 +31,7 @@ import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import type { JudgeSessionDoc, WithId } from "@/lib/types";
 
-const APP_VERSION = "2.1.0";
+const APP_VERSION = "3.0.0";
 
 type Status = "idle" | "running" | "ok" | "fail";
 interface ProbeResult {

@@ -1,39 +1,76 @@
 "use client";
 
+/**
+ * Tab Peserta (V2 bagian F & L):
+ * - Tambah (nomor dada otomatis ATAU manual), edit, hapus, impor massal, cari, filter status.
+ * - Pilih banyak (checkbox) -> hapus massal dengan konfirmasi.
+ * - Riwayat penilaian per peserta: rekap tanda recall per ronde (dibaca langsung dari Firestore
+ *   saat dialog dibuka — data terbaru, bukan cache layar).
+ */
 import { useMemo, useState } from "react";
+import { collection, getDocs } from "firebase/firestore";
+import { getDb, isClient } from "@/lib/firebase";
 import { useEventData } from "@/lib/eventContext";
 import { addParticipant, updateParticipant, deleteParticipant, bulkImportParticipants, parseBulkParticipants, reorderDocs } from "@/lib/operatorActions";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
+import type { RoundDoc, VoteDoc, WithId } from "@/lib/types";
 
 export default function ParticipantsTab({ actor }: { actor: string }) {
-  const { eventId, event, categories, participants, activeCategory, activeRound, rounds } = useEventData();
+  const { eventId, categories, participants, activeCategory, activeRound, rounds } = useEventData();
   const modal = useModal();
   const toast = useToast();
   const [catId, setCatId] = useState<string>("");
   const [bib, setBib] = useState("");
   const [name, setName] = useState("");
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"semua" | "active" | "eliminated">("semua");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [history, setHistory] = useState<{ bib: string; name: string; rows: { round: string; cells: string }[] } | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
 
   const chosenCat = categories.find((c) => c.id === catId) ?? activeCategory ?? categories[0] ?? null;
   const displayCatId = chosenCat?.id ?? "";
 
   const sorted = useMemo(() => [...participants].sort((a, b) => a.order - b.order), [participants]);
 
-  const hasAnyVotes = useMemo(() => {
-    // kategori pilihan sudah punya suara? (cek client-side ringan: ronde finalized/closed ada & ada kiriman)
-    return rounds.some((r) => r.id && (r.status === "finalized" || r.status === "closed"));
-  }, [rounds]);
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return sorted.filter((p) => {
+      if (q && !p.bib.toLowerCase().includes(q) && !p.name.toLowerCase().includes(q)) return false;
+      if (statusFilter !== "semua" && p.status !== statusFilter) return false;
+      return true;
+    });
+  }, [sorted, search, statusFilter]);
+
+  const hasAnyVotes = useMemo(
+    () => rounds.some((r) => r.id && (r.status === "finalized" || r.status === "closed")),
+    [rounds]
+  );
+
+  // Nomor dada otomatis: bilangan bulat terbesar yang sudah dipakai + 1
+  const suggestBib = useMemo(() => {
+    const nums = participants
+      .map((p) => parseInt(p.bib, 10))
+      .filter((n) => Number.isFinite(n) && n >= 0);
+    const next = nums.length ? Math.max(...nums) + 1 : 1;
+    return String(next);
+  }, [participants]);
 
   const doAdd = async () => {
     if (!displayCatId) return toast("warn", "Pilih kategori dulu");
+    if (!bib.trim() || !name.trim()) return toast("warn", "Isi no. dada dan nama peserta");
+    setBusy(true);
     try {
       await addParticipant(actor, eventId, displayCatId, bib, name);
+      toast("success", `Peserta no. ${bib} ditambahkan`);
       setBib("");
       setName("");
-      toast("success", `Peserta no. ${bib} ditambahkan`);
     } catch (e) {
       toast("error", (e as Error).message);
     }
+    setBusy(false);
   };
 
   const doImport = async () => {
@@ -47,12 +84,14 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
     if (!text) return;
     const rows = parseBulkParticipants(text);
     if (rows.length === 0) return toast("error", "Tidak ada baris valid. Format: no dada,nama");
+    setBusy(true);
     try {
       const res = await bulkImportParticipants(actor, eventId, displayCatId, rows);
       toast("success", `${res.added.length} peserta ditambahkan, ${res.skipped.length} dilewati (no dada duplikat)`);
     } catch (e) {
       toast("error", (e as Error).message);
     }
+    setBusy(false);
   };
 
   const doEdit = async (b: string, oldName: string) => {
@@ -66,7 +105,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
     const ok = await modal.confirm({
       title: `Hapus peserta no. ${b}?`,
       message: hasAnyVotes
-        ? "PERINGATAN: kategori ini sudah memiliki ronde berjalan. Penghapusan akan ditolak bila kategori sudah punya suara juri."
+        ? "PERINGATAN: kategori ini sudah memiliki ronde berjalan. Penghapusan ditolak bila kategori sudah punya suara juri (gunakan eliminasi untuk menggugurkan)."
         : "Peserta dihapus permanen.",
       danger: true,
       confirmLabel: "Hapus",
@@ -74,10 +113,73 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
     if (!ok) return;
     try {
       await deleteParticipant(actor, eventId, displayCatId, b);
+      setSelected((s) => {
+        const n = new Set(s);
+        n.delete(b);
+        return n;
+      });
       toast("success", "Peserta dihapus");
     } catch (e) {
       toast("error", (e as Error).message);
     }
+  };
+
+  const doDeleteSelected = async () => {
+    if (selected.size === 0) return;
+    const ok = await modal.confirm({
+      title: `Hapus ${selected.size} peserta terpilih?`,
+      message: "Peserta pada kategori yang sudah punya suara akan ditolak otomatis (riwayat kompetisi aman).",
+      danger: true,
+      confirmLabel: "Hapus Semua",
+    });
+    if (!ok) return;
+    setBusy(true);
+    let deleted = 0;
+    let rejected = 0;
+    for (const b of selected) {
+      try {
+        await deleteParticipant(actor, eventId, displayCatId, b);
+        deleted += 1;
+      } catch {
+        rejected += 1;
+      }
+    }
+    setSelected(new Set());
+    setBusy(false);
+    toast(rejected ? "warn" : "success", `${deleted} dihapus${rejected ? `, ${rejected} ditolak (sudah ada suara)` : ""}`);
+  };
+
+  const doShowHistory = async (p: { bib: string; name: string }) => {
+    if (!displayCatId || !isClient) return;
+    setHistoryLoading(true);
+    setHistory({ bib: p.bib, name: p.name, rows: [] });
+    try {
+      const db = getDb();
+      const rSnap = await getDocs(collection(db, "events", eventId, "categories", displayCatId, "rounds"));
+      const rowsOut: { round: string; cells: string }[] = [];
+      for (const r of rSnap.docs.sort((a, b) => (a.data().index ?? 0) - (b.data().index ?? 0))) {
+        const round = r.data() as RoundDoc;
+        const vSnap = await getDocs(collection(db, "events", eventId, "categories", displayCatId, "rounds", r.id, "votes"));
+        const cells: string[] = [];
+        for (const vd of vSnap.docs) {
+          const v = vd.data() as VoteDoc;
+          if (round.type === "Final") {
+            const rank = v.ranking?.[p.bib];
+            if (rank != null) cells.push(`${v.dance} rank ${rank}`);
+          } else if ((v.recall ?? []).includes(p.bib)) {
+            cells.push(`${v.dance} ✓`);
+          }
+        }
+        rowsOut.push({
+          round: `Ronde ${round.index} — ${round.type}`,
+          cells: cells.length ? cells.join(" · ") : "tidak dipilih / belum ada suara",
+        });
+      }
+      setHistory({ bib: p.bib, name: p.name, rows: rowsOut });
+    } catch {
+      setHistory({ bib: p.bib, name: p.name, rows: [] });
+    }
+    setHistoryLoading(false);
   };
 
   return (
@@ -87,7 +189,10 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
         <label className="text-xs font-bold uppercase text-slate-500">Kategori:</label>
         <select
           value={displayCatId}
-          onChange={(e) => setCatId(e.target.value)}
+          onChange={(e) => {
+            setCatId(e.target.value);
+            setSelected(new Set());
+          }}
           className="rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold outline-none focus:border-brand-600"
         >
           {categories.length === 0 && <option value="">(belum ada kategori)</option>}
@@ -98,7 +203,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
             </option>
           ))}
         </select>
-        {chosenCat && <span className="text-xs text-slate-500">Dansa: {chosenCat.dances.join(", ")}</span>}
+        {chosenCat && <span className="text-xs text-slate-500">Dance: {chosenCat.dances.join(", ")}</span>}
         <div className="ml-auto flex gap-2">
           <button onClick={doImport} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50">
             Impor Massal
@@ -112,12 +217,21 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
           <div className="flex flex-wrap items-end gap-2">
             <div className="w-28">
               <label className="mb-1 block text-xs font-bold uppercase text-slate-500">No. dada</label>
-              <input
-                value={bib}
-                onChange={(e) => setBib(e.target.value.trim())}
-                placeholder="101"
-                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-mono font-bold outline-none focus:border-brand-600"
-              />
+              <div className="flex gap-1">
+                <input
+                  value={bib}
+                  onChange={(e) => setBib(e.target.value.trim())}
+                  placeholder={suggestBib}
+                  className="w-full min-w-0 rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-mono font-bold outline-none focus:border-brand-600"
+                />
+                <button
+                  onClick={() => setBib(suggestBib)}
+                  title="Pakai nomor otomatis"
+                  className="flex-none rounded-xl border border-slate-300 bg-slate-50 px-2.5 text-xs font-extrabold text-slate-600 hover:bg-slate-100"
+                >
+                  Oto
+                </button>
+              </div>
             </div>
             <div className="min-w-[200px] flex-1">
               <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Nama peserta</label>
@@ -129,76 +243,165 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
                 className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-medium outline-none focus:border-brand-600"
               />
             </div>
-            <button onClick={doAdd} className="rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-extrabold text-white hover:bg-brand-700">
-              Tambah
+            <button onClick={doAdd} disabled={busy} className="rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-extrabold text-white hover:bg-brand-700 disabled:opacity-50">
+              {busy ? "Menyimpan..." : "Tambah"}
             </button>
           </div>
         </section>
       )}
 
+      {/* Toolbar pencarian + aksi massal */}
+      <section className="flex flex-wrap items-center gap-2">
+        <input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Cari no. dada / nama..."
+          className="min-w-[180px] flex-1 rounded-full border border-slate-300 px-4 py-2 text-sm font-medium outline-none focus:border-brand-600"
+        />
+        <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)} className="rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold outline-none">
+          <option value="semua">Semua status</option>
+          <option value="active">Aktif</option>
+          <option value="eliminated">Gugur</option>
+        </select>
+        <span className="rounded-full bg-brand-50 px-3 py-1.5 text-xs font-extrabold text-brand-700">{filtered.length} peserta</span>
+        {filtered.length > 0 && (
+          <button
+            onClick={() => setSelected(selected.size === filtered.length ? new Set() : new Set(filtered.map((p) => p.bib)))}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50"
+          >
+            {selected.size === filtered.length && selected.size > 0 ? "Batal pilih semua" : "Pilih semua"}
+          </button>
+        )}
+        {selected.size > 0 && (
+          <button onClick={doDeleteSelected} disabled={busy} className="rounded-lg bg-red-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-red-700 disabled:opacity-50">
+            {busy ? "Menghapus..." : `Hapus (${selected.size})`}
+          </button>
+        )}
+      </section>
+
       {/* Tabel peserta */}
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-card">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="border-b-2 border-slate-200 bg-slate-50 text-left text-xs font-extrabold uppercase tracking-wide text-slate-500">
-              <th className="px-3 py-2.5">No.</th>
-              <th className="px-3 py-2.5">No. dada</th>
-              <th className="px-3 py-2.5">Nama</th>
-              <th className="px-3 py-2.5">Status</th>
-              <th className="px-3 py-2.5 text-right">Aksi</th>
-            </tr>
-          </thead>
-          <tbody>
-            {sorted.map((p) => (
-              <tr key={p.id} className="border-b border-slate-100">
-                <td className="px-3 py-2 font-mono font-bold text-slate-500">{p.order}</td>
-                <td className="px-3 py-2 font-mono font-extrabold text-brand-700">{p.bib}</td>
-                <td className="px-3 py-2 font-semibold">{p.name}</td>
-                <td className="px-3 py-2">
-                  {p.status === "eliminated" ? (
-                    <span className="rounded-full bg-red-50 px-2 py-0.5 text-xs font-extrabold text-red-700">
-                      Gugur (ronde {rounds.find((r) => r.id === p.eliminatedInRoundId)?.index ?? "?"})
-                    </span>
-                  ) : (
-                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-extrabold text-emerald-700">Aktif</span>
-                  )}
-                </td>
-                <td className="px-3 py-2 text-right">
-                  <div className="inline-flex gap-1.5">
-                    <button
-                      onClick={() => reorderDocs(actor, eventId, ["events", eventId, "categories", displayCatId, "participants"], participants, p.id, -1, "peserta").catch((e) => toast("error", e.message))}
-                      className="rounded-md border border-slate-200 px-1.5 py-1 text-xs font-bold hover:bg-slate-50"
-                    >
-                      ↑
-                    </button>
-                    <button
-                      onClick={() => reorderDocs(actor, eventId, ["events", eventId, "categories", displayCatId, "participants"], participants, p.id, 1, "peserta").catch((e) => toast("error", e.message))}
-                      className="rounded-md border border-slate-200 px-1.5 py-1 text-xs font-bold hover:bg-slate-50"
-                    >
-                      ↓
-                    </button>
-                    <button onClick={() => doEdit(p.bib, p.name)} className="rounded-md border border-slate-200 px-2 py-1 text-xs font-bold hover:bg-slate-50">Edit</button>
-                    <button onClick={() => doDelete(p.bib)} className="rounded-md border border-red-200 bg-red-50 px-2 py-1 text-xs font-bold text-red-700 hover:bg-red-100">Hapus</button>
-                  </div>
-                </td>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b-2 border-slate-200 bg-slate-50 text-left text-xs font-extrabold uppercase tracking-wide text-slate-500">
+                <th className="px-3 py-2.5">Pilih</th>
+                <th className="px-3 py-2.5">No.</th>
+                <th className="px-3 py-2.5">No. dada</th>
+                <th className="px-3 py-2.5">Nama</th>
+                <th className="px-3 py-2.5">Status</th>
+                <th className="px-3 py-2.5 text-right">Aksi</th>
               </tr>
-            ))}
-            {sorted.length === 0 && (
-              <tr>
-                <td colSpan={5} className="px-3 py-8 text-center text-sm text-slate-500">
-                  {displayCatId ? "Belum ada peserta. Gunakan tambah manual atau Impor Massal." : "Buat kategori terlebih dahulu di tab Kategori."}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {filtered.map((p) => (
+                <tr key={p.id} className={`border-b border-slate-100 ${selected.has(p.bib) ? "bg-red-50/50" : ""}`}>
+                  <td className="px-3 py-2">
+                    <input
+                      type="checkbox"
+                      checked={selected.has(p.bib)}
+                      onChange={() =>
+                        setSelected((s) => {
+                          const n = new Set(s);
+                          if (n.has(p.bib)) n.delete(p.bib);
+                          else n.add(p.bib);
+                          return n;
+                        })
+                      }
+                      className="h-4 w-4"
+                    />
+                  </td>
+                  <td className="px-3 py-2 font-mono font-bold text-slate-500">{p.order}</td>
+                  <td className="px-3 py-2 font-mono font-extrabold text-brand-700">{p.bib}</td>
+                  <td className="px-3 py-2 font-semibold">{p.name}</td>
+                  <td className="px-3 py-2">
+                    {p.status === "eliminated" ? (
+                      <span className="rounded-full bg-red-50 px-2 py-0.5 text-xs font-extrabold text-red-700">
+                        Gugur (ronde {rounds.find((r) => r.id === p.eliminatedInRoundId)?.index ?? "?"})
+                      </span>
+                    ) : (
+                      <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-extrabold text-emerald-700">Aktif</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-2 text-right">
+                    <div className="inline-flex gap-1.5">
+                      <button
+                        onClick={() => reorderDocs(actor, eventId, ["events", eventId, "categories", displayCatId, "participants"], participants, p.id, -1, "peserta").catch((e) => toast("error", e.message))}
+                        className="rounded-md border border-slate-200 px-1.5 py-1 text-xs font-bold hover:bg-slate-50"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        onClick={() => reorderDocs(actor, eventId, ["events", eventId, "categories", displayCatId, "participants"], participants, p.id, 1, "peserta").catch((e) => toast("error", e.message))}
+                        className="rounded-md border border-slate-200 px-1.5 py-1 text-xs font-bold hover:bg-slate-50"
+                      >
+                        ↓
+                      </button>
+                      <button onClick={() => doShowHistory(p)} className="rounded-md border border-slate-200 px-2 py-1 text-xs font-bold hover:bg-slate-50">Riwayat</button>
+                      <button onClick={() => doEdit(p.bib, p.name)} className="rounded-md border border-slate-200 px-2 py-1 text-xs font-bold hover:bg-slate-50">Edit</button>
+                      <button onClick={() => doDelete(p.bib)} className="rounded-md border border-red-200 bg-red-50 px-2 py-1 text-xs font-bold text-red-700 hover:bg-red-100">Hapus</button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {filtered.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-3 py-8 text-center text-sm text-slate-500">
+                    {displayCatId
+                      ? participants.length === 0
+                        ? "Belum ada peserta. Gunakan tambah manual, nomor otomatis, atau Impor Massal."
+                        : "Tidak ada peserta yang cocok dengan pencarian/filter."
+                      : "Buat kategori terlebih dahulu di tab Kategori."}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </section>
 
       {activeRound && (
         <p className="text-xs text-slate-500">
           Ronde aktif saat ini: #{activeRound.index} {activeRound.type} ({activeRound.status}) — kuota {activeRound.quota}.
-          {" "}{event?.status === "berlangsung" ? "" : ""}
         </p>
+      )}
+
+      {/* Riwayat penilaian */}
+      {history && (
+        <div className="fixed inset-0 z-[300] flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm" onClick={() => setHistory(null)}>
+          <div className="max-h-[80vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-start justify-between">
+              <h3 className="text-lg font-extrabold text-slate-900">
+                Riwayat — No. {history.bib} <span className="text-sm font-semibold text-slate-500">{history.name}</span>
+              </h3>
+              <button onClick={() => setHistory(null)} className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-200">Tutup</button>
+            </div>
+            {historyLoading ? (
+              <p className="py-8 text-center text-sm text-slate-500">Memuat dari Firebase...</p>
+            ) : (
+              <table className="mt-3 w-full text-sm">
+                <thead>
+                  <tr className="border-b-2 border-slate-200 bg-slate-50 text-left text-xs font-extrabold uppercase text-slate-500">
+                    <th className="px-2 py-2">Ronde</th>
+                    <th className="px-2 py-2">Hasil penilaian juri</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.rows.map((r, i) => (
+                    <tr key={i} className="border-b border-slate-100">
+                      <td className="px-2 py-2 font-semibold text-slate-600">{r.round}</td>
+                      <td className="px-2 py-2">{r.cells}</td>
+                    </tr>
+                  ))}
+                  {history.rows.length === 0 && (
+                    <tr><td colSpan={2} className="py-6 text-center text-sm text-slate-500">Belum ada ronde pada kategori ini.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            )}
+            <p className="mt-2 text-xs text-slate-400">Data dibaca langsung dari Firebase saat dialog dibuka.</p>
+          </div>
+        </div>
       )}
     </div>
   );

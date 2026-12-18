@@ -72,14 +72,34 @@ d("firestore.rules (emulator)", () => {
 
   const loginJudge = async (uid: string, judgeId: string, pin: string) => {
     await assertSucceeds(
-      judgeDb(uid).doc(`events/E1/judgeSessions/${uid}`).set({ judgeId, pin, confirmed: false })
+      judgeDb(uid).doc(`events/E1/judgeSessions/${uid}`).set({ judgeId, ...(pin ? { pin } : {}), confirmed: false })
     );
+    // Login juri v3: perangkat mengambil slot nomor juri (pengambilalihan aman)
+    await assertSucceeds(judgeDb(uid).doc(`events/E1/judgeSlots/${judgeId}`).set({ uid }));
   };
 
-  it("juri dengan PIN benar bisa membuat sesi; PIN salah ditolak", async () => {
+  it("juri dengan PIN benar bisa membuat sesi; PIN salah ditolak; mode tanpa PIN bisa tanpa PIN", async () => {
     await seed();
     await loginJudge("dev1", "J1", "1234");
     await assertFails(judgeDb("dev2").doc("events/E1/judgeSessions/dev2").set({ judgeId: "J1", pin: "9999" }));
+    // PIN benar tetap diterima di mode tanpa PIN
+    await assertSucceeds(judgeDb("dev3").doc("events/E1/judgeSessions/dev3").set({ judgeId: "J2", pin: "5678" }));
+    // Mode tanpa PIN (event.pinRequired != true): PIN kosong juga diterima
+    await assertSucceeds(judgeDb("dev4").doc("events/E1/judgeSessions/dev4").set({ judgeId: "J2" }));
+  });
+
+  it("slot sesi: perangkat lama kehilangan hak tulis setelah diambil alih perangkat baru", async () => {
+    await seed();
+    await loginJudge("dev1", "J1", "1234");
+    const draftRef = (uid: string) =>
+      judgeDb(uid).doc("events/E1/categories/C1/rounds/R1/drafts/J1_C");
+    await assertSucceeds(draftRef("dev1").set({ judgeId: "J1", dance: "C", recall: ["101"], ranking: {} }));
+    // Perangkat kedua login dengan juri yang sama -> slot pindah
+    await loginJudge("dev2", "J1", "1234");
+    // Perangkat lama TIDAK bisa menulis lagi
+    await assertFails(draftRef("dev1").set({ judgeId: "J1", dance: "C", recall: [], ranking: {} }));
+    // Perangkat baru yang memegang slot bisa menulis
+    await assertSucceeds(draftRef("dev2").set({ judgeId: "J1", dance: "C", recall: ["101"], ranking: {} }));
   });
 
   it("juri bisa menulis draft miliknya saat ronde open", async () => {
@@ -105,6 +125,45 @@ d("firestore.rules (emulator)", () => {
         judgeId: "J2", dance: "C", recall: ["101"], ranking: {}, locked: true,
       })
     );
+  });
+
+  it("juri dengan tugas terbatas tidak bisa menulis di kategori lain", async () => {
+    await seed();
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await db.doc("events/E1/categories/C2").set({
+        name: "Juara B", normalizedName: "juara b", groupKey: "juara b", order: 2, dances: ["R"],
+      });
+      await db.doc("events/E1/categories/C2/rounds/R1").set({
+        type: "Penyisihan", index: 1, quota: 2, status: "open",
+        advancedBibs: [], eliminatedBibs: [], version: 0,
+      });
+      // J2 hanya ditugaskan kategori C2
+      await db.doc("events/E1/judges/J2").set({ name: "Juri 2", order: 2, active: true, allowedCategories: ["C2"] });
+    });
+    await loginJudge("dev1", "J2", "5678");
+    // boleh di kategori tugasnya
+    await assertSucceeds(
+      judgeDb("dev1").doc("events/E1/categories/C2/rounds/R1/votes/J2_R").set({
+        judgeId: "J2", dance: "R", recall: [], ranking: {}, locked: true,
+      })
+    );
+    // ditolak di kategori lain
+    await assertFails(
+      judgeDb("dev1").doc("events/E1/categories/C1/rounds/R1/votes/J2_C").set({
+        judgeId: "J2", dance: "C", recall: ["101"], ranking: {}, locked: true,
+      })
+    );
+  });
+
+  it("slot sesi hanya boleh diambil dengan sesi valid; uid wajib milik penulis", async () => {
+    await seed();
+    // tanpa sesi: tidak bisa membuat slot
+    await assertFails(judgeDb("devX").doc("events/E1/judgeSlots/J1").set({ uid: "devX" }));
+    // dengan sesi J1: boleh, dan uid slot wajib = uid penulis
+    await judgeDb("dev1").doc("events/E1/judgeSessions/dev1").set({ judgeId: "J1", pin: "1234", confirmed: false });
+    await assertFails(judgeDb("dev1").doc("events/E1/judgeSlots/J1").set({ uid: "other-uid" }));
+    await assertSucceeds(judgeDb("dev1").doc("events/E1/judgeSlots/J1").set({ uid: "dev1" }));
   });
 
   it("juri tidak bisa menulis suara saat ronde closed", async () => {

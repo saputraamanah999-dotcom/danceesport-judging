@@ -69,8 +69,6 @@ export default function OperatorDashboard({ email }: { email: string }) {
     if (isClient) localStorage.setItem("dej.operator.event", id);
   };
 
-  const current = events.find((e) => e.id === eventId) ?? null;
-
   const doCreateEvent = async () => {
     const name = await modal.prompt({ title: "Buat Event Baru", message: "Nama kejuaraan/sesi:", placeholder: "mis. Kejuaraan Kota 2026" });
     if (!name) return;
@@ -79,12 +77,14 @@ export default function OperatorDashboard({ email }: { email: string }) {
     try {
       const id = await createEvent(email, name, code);
       selectEvent(id);
-      toast("success", "Event dibuat");
+      toast("success", "Event dibuat — atur info & juri di tab Sesi, kategori di tab Kategori");
       setTab("sesi");
     } catch (e) {
       toast("error", (e as Error).message);
     }
   };
+
+  const current = events.find((e) => e.id === eventId) ?? null;
 
   const doDeleteEvent = async () => {
     if (!current) return;
@@ -104,12 +104,6 @@ export default function OperatorDashboard({ email }: { email: string }) {
     } catch (e) {
       toast("error", (e as Error).message);
     }
-  };
-
-  const doSetStatus = async (status: "persiapan" | "berlangsung" | "selesai") => {
-    if (!current) return;
-    await updateEvent(email, current.id, { status });
-    toast("success", `Status event: ${status}`);
   };
 
   return (
@@ -187,7 +181,6 @@ export default function OperatorDashboard({ email }: { email: string }) {
                 eventId={current.id}
                 event={current}
                 onDelete={doDeleteEvent}
-                onSetStatus={doSetStatus}
               />
             )}
             {tab === "juri" && <JudgesTab actor={email} />}

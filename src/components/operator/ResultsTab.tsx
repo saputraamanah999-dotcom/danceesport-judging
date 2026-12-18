@@ -8,6 +8,7 @@ import { useEventData } from "@/lib/eventContext";
 import { computeRecallResults, computeRule10, computeRule11, pointsForPlace } from "@/lib/scoring";
 import { unlockVote, resetJudgeVotes, editJudgeVote, publishResults, unpublishResults, setActiveRound } from "@/lib/operatorActions";
 import { buildCsv, downloadText, copyToClipboard } from "@/lib/csv";
+import { openPrintReport, downloadExcel, type PrintReportMeta } from "@/lib/printReport";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import type { EventDoc, PublishedDoc, RoundDoc, VoteDoc, CategoryDoc, WithId } from "@/lib/types";
@@ -156,6 +157,75 @@ export default function ResultsTab({ actor }: { actor: string }) {
     toast("success", "CSV diunduh");
   };
 
+  const doExportExcel = () => {
+    const all = buildResultRowsForCsv();
+    downloadExcel(`hasil_${cat?.name ?? "kategori"}_${round?.type ?? "ronde"}`.replace(/\s+/g, "_"), all[0].map((c) => String(c)), all.slice(1));
+    toast("success", "Excel (.xls) diunduh");
+  };
+
+  // ---------------- laporan cetak A4 (PDF via dialog cetak) ----------------
+  const printMeta = (title: string, subtitle?: string, infos?: string[], notes?: string[]) => ({
+    eventName: event?.name ?? "-",
+    eventDate: event?.date,
+    eventLocation: event?.location,
+    title,
+    subtitle,
+    infos,
+    notes,
+  });
+
+  const doPrintResults = () => {
+    if (!round) return;
+    const meta: PrintReportMeta = {
+      ...printMeta(
+        round.type === "Final" ? "HASIL FINAL" : "HASIL RONDE",
+        `${cat?.name ?? ""} — Ronde ${round.index} ${round.type}`,
+        [`Kategori: ${cat?.name ?? "-"}`, `Dance: ${dances.join(", ")}`, `Status ronde: ${round.status}`],
+        round.type === "Final"
+          ? ["Final satu dance: Skating System Rule 10; multi-dance: Rule 11 (total tempat + pemutus mayoritas)."]
+          : ["Penyisihan s.d. Semi Final: peringkat = jumlah tanda recall dari seluruh juri."]
+      ),
+      columns: round.type === "Final"
+        ? ["Tempat", "No. Dada", "Nama", "Poin", "Ket."]
+        : ["Posisi", "No. Dada", "Nama", "Tanda Recall"],
+      rows: buildResultRowsForCsv().slice(1).map((r) => [r[0] ?? "", r[1] ?? "", r[2] ?? "", r[3] ?? "", r[4] ?? ""] as (string | number)[]),
+    };
+    openPrintReport(meta) ? toast("success", "Laporan cetak dibuka") : toast("error", "Popup diblokir browser — izinkan popup lalu coba lagi");
+  };
+
+  const doPrintJudgeRecap = () => {
+    if (!round) return;
+    const activeBibs = participants.filter((p) => p.status === "active").map((p) => p.bib);
+    const activeJudges = judges.filter((j) => j.active).sort((a, b) => a.order - b.order);
+    const meta: PrintReportMeta = {
+      ...printMeta(
+        "REKAP PENILAIAN JURI",
+        `${cat?.name ?? ""} — Ronde ${round.index} ${round.type}`,
+        [`Juri aktif: ${activeJudges.length}`, `Dance: ${dances.join(", ")}`],
+        votes.length === 0 ? ["Belum ada kiriman juri pada ronde ini."] : ["Isi sel = dance yang dipilih (recall) juri untuk peserta tersebut."]
+      ),
+      columns: ["No. Dada", "Nama", ...activeJudges.map((j) => j.name), "Total Tanda"],
+      rows: activeBibs.map((b) => [
+        b,
+        participantName(b),
+        ...activeJudges.map((j) => dances.filter((d) => votes.some((v) => v.judgeId === j.id && v.dance === d && (v.recall ?? []).includes(b))).join(",") || "-"),
+        activeJudges.reduce((acc, j) => acc + dances.filter((d) => votes.some((v) => v.judgeId === j.id && v.dance === d && (v.recall ?? []).includes(b))).length, 0),
+      ]),
+    };
+    openPrintReport(meta) ? toast("success", "Rekap juri dibuka untuk cetak") : toast("error", "Popup diblokir browser — izinkan popup lalu coba lagi");
+  };
+
+  const doPrintParticipants = () => {
+    const meta: PrintReportMeta = {
+      ...printMeta("DAFTAR PESERTA", cat?.name ?? "", [`Kategori: ${cat?.name ?? "-"}`, `Jumlah: ${participants.length} peserta`]),
+      columns: ["No. Urut", "No. Dada", "Nama", "Status"],
+      rows: [...participants]
+        .sort((a, b) => a.order - b.order)
+        .map((p, i) => [i + 1, p.bib, p.name, p.status === "eliminated" ? `Gugur` : "Aktif"]),
+    };
+    openPrintReport(meta) ? toast("success", "Daftar peserta dibuka untuk cetak") : toast("error", "Popup diblokir browser — izinkan popup lalu coba lagi");
+  };
+
   const doPublish = async () => {
     if (!cat || !round) return;
     const rows =
@@ -213,7 +283,10 @@ export default function ResultsTab({ actor }: { actor: string }) {
         </select>
         <div className="ml-auto flex flex-wrap gap-2 no-print">
           <button onClick={doExportCsv} disabled={!round} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50 disabled:opacity-40">Export CSV</button>
-          <button onClick={() => window.print()} disabled={!round} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50 disabled:opacity-40">Cetak / PDF</button>
+          <button onClick={doExportExcel} disabled={!round} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50 disabled:opacity-40">Export Excel</button>
+          <button onClick={doPrintResults} disabled={!round} className="rounded-lg bg-slate-800 px-3 py-2 text-xs font-extrabold text-white hover:bg-slate-700 disabled:opacity-40">Cetak Hasil (A4/PDF)</button>
+          <button onClick={doPrintJudgeRecap} disabled={!round} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50 disabled:opacity-40">Cetak Rekap Juri</button>
+          <button onClick={doPrintParticipants} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50">Cetak Daftar Peserta</button>
           <button onClick={doPublish} disabled={!round || votesLQ.loading} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40">Publikasi</button>
           <button
             onClick={() => copyToClipboard(liveLink).then((ok) => toast(ok ? "success" : "warn", ok ? "Tautan layar publik disalin" : "Tidak bisa menyalin otomatis"))}
@@ -311,8 +384,60 @@ export default function ResultsTab({ actor }: { actor: string }) {
         </section>
       )}
 
+      <PublishedList actor={actor} />
       <MergedResults actor={actor} />
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Daftar publikasi aktif + batalkan publikasi (V2 bagian M)
+// ---------------------------------------------------------------------------
+
+function PublishedList({ actor }: { actor: string }) {
+  const { eventId } = useEventData();
+  const toast = useToast();
+  const modal = useModal();
+  const pubQ = useMemo(() => (eventId && isClient ? collection(getDb(), "events", eventId, "published") : null), [eventId]);
+  const pubLQ = useLiveQuery<PublishedDoc>(pubQ);
+  const pubs = [...pubLQ.data].sort(
+    (a, b) => (a.categoryName ?? "").localeCompare(b.categoryName ?? "") || (a.roundType ?? "").localeCompare(b.roundType ?? "")
+  );
+
+  const doUnpublish = async (p: WithId<PublishedDoc>) => {
+    const ok = await modal.confirm({
+      title: "Batalkan publikasi?",
+      message: `"${p.categoryName} — ${p.roundType}" akan dihapus dari layar publik. Data hasil di tab ini tetap ada.`,
+      danger: true,
+      confirmLabel: "Batalkan Publikasi",
+    });
+    if (!ok) return;
+    try {
+      await unpublishResults(actor, eventId, p.id, `${p.categoryName} — ${p.roundType}`);
+      toast("success", "Publikasi dibatalkan");
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  return (
+    <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-card">
+      <h2 className="text-base font-extrabold text-slate-900">Status Publikasi ({pubs.length})</h2>
+      <p className="mt-1 text-xs text-slate-500">Hasil yang tampil di layar publik /live. Publikasi baru menimpa hasil kategori+ronde yang sama.</p>
+      <div className="mt-2 space-y-2">
+        {pubs.map((p) => (
+          <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/40 p-2.5">
+            <div className="text-sm font-semibold text-slate-700">
+              <b>{p.categoryName}</b> · {p.roundType} · {p.rows.length} baris
+            </div>
+            <button onClick={() => doUnpublish(p)} className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100">
+              Batalkan Publikasi
+            </button>
+          </div>
+        ))}
+        {pubs.length === 0 && <p className="py-3 text-center text-sm text-slate-500">Belum ada yang dipublikasikan.</p>}
+      </div>
+    </section>
   );
 }
 

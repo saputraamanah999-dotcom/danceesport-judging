@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useEventData } from "@/lib/eventContext";
-import { createRound, updateRound, setRoundStatus, deleteRound, performElimination, rollbackElimination, setActiveRound } from "@/lib/operatorActions";
+import { createRound, updateRound, setRoundStatus, deleteRound, resetRound, performElimination, rollbackElimination, setActiveRound } from "@/lib/operatorActions";
 import { evaluateElimination, type TieResolution } from "@/lib/elimination";
 import { suggestQuota } from "@/lib/scoring";
 import { ROUND_TYPES } from "@/lib/types";
@@ -59,11 +59,27 @@ export default function RoundsTab({ actor }: { actor: string }) {
   };
 
   const doDeleteRound = async (r: WithId<RoundDoc>) => {
-    const ok = await modal.confirm({ title: `Hapus ronde ${r.index}?`, message: "Ditolak bila ronde sudah berisi suara/draft.", danger: true, confirmLabel: "Hapus" });
+    const ok = await modal.confirm({ title: `Hapus ronde ${r.index}?`, message: "Ditolak bila ronde sudah berisi suara/draft (gunakan Reset Ronde dulu).", danger: true, confirmLabel: "Hapus" });
     if (!ok) return;
     try {
       await deleteRound(actor, eventId, activeCategory!.id, r.id, `${r.index} ${r.type}`);
       toast("success", "Ronde dihapus");
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const doResetRound = async (r: WithId<RoundDoc>) => {
+    const ok = await modal.confirm({
+      title: `RESET ronde ${r.index} (${r.type})?`,
+      message: "SEMUA draft & suara juri pada ronde ini dihapus permanen dan status kembali 'pending'. Juri memilih ulang dari nol. Ronde lain tidak terpengaruh.",
+      danger: true,
+      confirmLabel: "Reset Ronde",
+    });
+    if (!ok) return;
+    try {
+      const res = await resetRound(actor, eventId, activeCategory!.id, r.id, `${r.index} ${r.type}`);
+      toast("success", `Ronde direset (${res.votes} suara + ${res.drafts} draft dihapus)`);
     } catch (e) {
       toast("error", (e as Error).message);
     }
@@ -136,6 +152,23 @@ export default function RoundsTab({ actor }: { actor: string }) {
         {rounds.map((r) => {
           const isActive = r.id === activeRound?.id;
           const isClosed = r.status === "closed" && isActive;
+          // Status penilaian juri untuk ronde ini (spesifikasi V2 bagian G)
+          const activeJudges = judges.filter((j) => j.active && !(Array.isArray(j.allowedCategories) && j.allowedCategories.length > 0 && !j.allowedCategories.includes(activeCategory?.id ?? "")));
+          const expected = Math.max(1, activeJudges.length) * (activeCategory?.dances.length ?? 1);
+          const received = votes.length;
+          const lockedCount = votes.filter((v) => v.locked).length;
+          const chip =
+            r.status === "pending"
+              ? { text: "Belum dimulai", cls: "bg-slate-100 text-slate-500" }
+              : r.status === "open"
+                ? received === 0
+                  ? { text: "Menunggu juri", cls: "bg-amber-50 text-amber-700" }
+                  : received < expected
+                    ? { text: `Sebagian juri (${received}/${expected})`, cls: "bg-blue-50 text-blue-700" }
+                    : { text: `Semua juri kirim (${received}/${expected})`, cls: "bg-emerald-50 text-emerald-700" }
+                : r.status === "closed"
+                  ? { text: "Ditutup — siap diproses", cls: "bg-rose-50 text-rose-700" }
+                  : { text: "Selesai (finalized)", cls: "bg-emerald-100 text-emerald-800" };
           return (
             <div key={r.id} className={`rounded-2xl border bg-white p-4 shadow-card ${isActive ? "border-brand-300 ring-2 ring-brand-100" : "border-slate-200"}`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -143,7 +176,11 @@ export default function RoundsTab({ actor }: { actor: string }) {
                   <span className="grid h-8 w-8 place-items-center rounded-lg bg-slate-100 text-sm font-extrabold text-slate-600">{r.index}</span>
                   <div>
                     <div className="text-sm font-extrabold text-slate-900">{r.type} {isActive && <span className="ml-1 rounded-full bg-brand-100 px-2 py-0.5 text-[10px] font-extrabold text-brand-700">AKTIF</span>}</div>
-                    <div className="text-xs text-slate-500">Kuota {r.quota} · Status: <b>{r.status}</b> · Versi {r.version}</div>
+                    <div className="text-xs text-slate-500">
+                      Kuota {r.quota} · Status: <b>{r.status}</b> · Versi {r.version}{" "}
+                      <span className={`ml-2 rounded-full px-2 py-0.5 text-[10px] font-extrabold ${chip.cls}`}>{chip.text}</span>
+                      {lockedCount > 0 && <span className="ml-1.5 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-extrabold text-slate-500">{lockedCount} terkunci</span>}
+                    </div>
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -158,8 +195,9 @@ export default function RoundsTab({ actor }: { actor: string }) {
                   )}
                   <button onClick={() => doQuota(r)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Kuota</button>
                   {!isActive && r.status !== "finalized" && (
-                    <button onClick={() => setActiveRound(actor, eventId, activeCategory!.id, r.id).then(() => toast("success", "Ronde diaktifkan"))} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Aktifkan</button>
+                    <button onClick={() => setActiveRound(actor, eventId, activeCategory!.id, r.id).then(() => toast("success", "Ronde diaktifkan")).catch((e) => toast("error", e.message))} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Aktifkan</button>
                   )}
+                  <button onClick={() => doResetRound(r)} className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100">Reset</button>
                   <button onClick={() => doDeleteRound(r)} className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100">Hapus</button>
                 </div>
               </div>

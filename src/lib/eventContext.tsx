@@ -18,6 +18,8 @@ import type {
   VoteDoc,
   VoteDraftDoc,
   JudgeSessionDoc,
+  JudgeSlotDoc,
+  DanceDoc,
   AuditLogDoc,
   WithId,
 } from "./types";
@@ -32,6 +34,10 @@ export interface EventBundle {
   votes: WithId<VoteDoc>[];
   drafts: WithId<VoteDraftDoc>[];
   sessions: WithId<JudgeSessionDoc>[];
+  /** Slot sesi juri (hanya scope judge: slot milik juri ini). */
+  judgeSlot: WithId<JudgeSlotDoc> | null;
+  /** Master dance per event (urut). */
+  eventDances: WithId<DanceDoc>[];
   auditLogs: WithId<AuditLogDoc>[];
   activeCategory: WithId<CategoryDoc> | null;
   activeRound: WithId<RoundDoc> | null;
@@ -108,6 +114,17 @@ export function EventProvider({
     () => (scope === "operator" && eventId && isClient ? collection(getDb(), "events", eventId, "judgeSessions") : null),
     [scope, eventId]
   );
+  // Slot sesi juri (scope judge): deteksi pengambilalihan sesi dari perangkat lain
+  const slotQ = useMemo(
+    () => (scope === "judge" && judgeId && eventId && isClient ? doc(getDb(), "events", eventId, "judgeSlots", judgeId) : null),
+    [scope, judgeId, eventId]
+  );
+  const slotLQ = useLiveDoc<JudgeSlotDoc>(slotQ);
+  // Master dance per event
+  const dancesQ = useMemo(
+    () => (eventId && isClient ? query(collection(getDb(), "events", eventId, "dances"), orderBy("order")) : null),
+    [eventId]
+  );
   const auditQ = useMemo(
     () =>
       scope === "operator" && eventId && isClient
@@ -123,6 +140,7 @@ export function EventProvider({
   const votes = useLiveQuery<VoteDoc>(votesQ);
   const drafts = useLiveQuery<VoteDraftDoc>(draftsQ);
   const sessions = useLiveQuery<JudgeSessionDoc>(sessionsQ);
+  const eventDances = useLiveQuery<DanceDoc>(dancesQ);
   const auditLogs = useLiveQuery<AuditLogDoc>(auditQ);
 
   const activeCategory = categories.data.find((c) => c.id === activeCategoryId) ?? null;
@@ -142,13 +160,15 @@ export function EventProvider({
       votes: votes.data,
       drafts: drafts.data,
       sessions: sessions.data,
+      judgeSlot: slotLQ.data,
+      eventDances: eventDances.data,
       auditLogs: auditLogs.data,
       activeCategory,
       activeRound,
       loading: ev.loading || judges.loading || categories.loading,
     }),
     [
-      eventId, scope, judgeId, ev, judges, categories, participants, rounds, votes, drafts, sessions, auditLogs,
+      eventId, scope, judgeId, ev, judges, categories, participants, rounds, votes, drafts, sessions, slotLQ, eventDances, auditLogs,
       activeCategory, activeRound,
     ]
   );

@@ -1,8 +1,15 @@
 "use client";
 
+/**
+ * Tab Juri (V2 bagian B.2 & J):
+ * - Tambah satu juri ATAU "buat cepat N juri" (nama Juri 1..N, PIN bersama opsional).
+ * - PIN opsional: bila event memakai mode tanpa PIN, juri login hanya dengan kode + nomor.
+ * - Kategori tugas per juri (kosong = semua kategori) — divalidasi rules di server.
+ * - Status aktif/nonaktif, online, sesi, jumlah kiriman pada ronde aktif.
+ */
 import { useState } from "react";
 import { useEventData } from "@/lib/eventContext";
-import { addJudge, updateJudge, setJudgePin, deleteJudge, reorderDocs, revokeSession, confirmSession } from "@/lib/operatorActions";
+import { addJudge, quickAddJudges, updateJudge, setJudgePin, deleteJudge, reorderDocs, revokeSession, confirmSession } from "@/lib/operatorActions";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import type { Timestamp } from "firebase/firestore";
@@ -14,19 +21,26 @@ function isOnline(lastSeen: Timestamp | undefined | null): boolean {
 }
 
 export default function JudgesTab({ actor }: { actor: string }) {
-  const { eventId, judges, sessions, activeCategory, activeRound, votes } = useEventData();
+  const { eventId, judges, sessions, categories, activeCategory, activeRound, votes, event } = useEventData();
   const modal = useModal();
   const toast = useToast();
   const [name, setName] = useState("");
   const [pin, setPin] = useState("");
+  const [quickCount, setQuickCount] = useState("");
+  const [quickPin, setQuickPin] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const pinModeOn = event?.pinRequired === true;
   const dances = activeCategory?.dances ?? [];
   const nextOrder = judges.length ? Math.max(...judges.map((j) => j.order)) + 1 : 1;
 
   const doAdd = async () => {
-    if (!name.trim() || !pin.trim()) {
-      toast("warn", "Isi nama dan PIN juri");
+    if (!name.trim()) {
+      toast("warn", "Isi nama juri");
+      return;
+    }
+    if (pinModeOn && !pin.trim()) {
+      toast("warn", "Event ini memakai mode PIN — isi PIN 4-6 angka");
       return;
     }
     setBusy(true);
@@ -41,12 +55,75 @@ export default function JudgesTab({ actor }: { actor: string }) {
     setBusy(false);
   };
 
+  const doQuickAdd = async () => {
+    const n = parseInt(quickCount, 10);
+    if (!Number.isFinite(n) || n < 1) {
+      toast("warn", "Isi jumlah juri, mis. 5");
+      return;
+    }
+    if (pinModeOn && !quickPin.trim()) {
+      toast("warn", "Event ini memakai mode PIN — isi PIN bersama 4-6 angka");
+      return;
+    }
+    const ok = await modal.confirm({
+      title: `Buat ${n} juri sekaligus?`,
+      message: `Akan dibuat "Juri ${nextOrder}" s/d "Juri ${nextOrder + n - 1}"${quickPin.trim() ? ` dengan PIN bersama ${quickPin.trim()}` : " tanpa PIN"}. Nama bisa diubah per juri setelah ini.`,
+      confirmLabel: "Buat",
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await quickAddJudges(actor, eventId, n, quickPin.trim(), nextOrder);
+      setQuickCount("");
+      setQuickPin("");
+      toast("success", `${n} juri dibuat`);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+    setBusy(false);
+  };
+
   const doPin = async (id: string, jname: string) => {
-    const p = await modal.prompt({ title: `Ubah PIN — ${jname}`, message: "PIN 4-6 angka, dipakai juri untuk masuk.", initial: "" });
+    const p = await modal.prompt({
+      title: `Atur PIN — ${jname}`,
+      message: pinModeOn
+        ? "PIN 4-6 angka, dipakai juri untuk masuk."
+        : "Event ini mode TANPA PIN — PIN hanya dipakai bila operator mengaktifkan mode PIN di tab Sesi.",
+      initial: "",
+    });
     if (!p) return;
     try {
       await setJudgePin(actor, eventId, id, p.trim());
       toast("success", "PIN diganti");
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const doTasks = async (id: string, jname: string, current: string[]) => {
+    if (categories.length === 0) {
+      toast("warn", "Belum ada kategori");
+      return;
+    }
+    const list = categories.map((c) => `${current.includes(c.id) ? "[x]" : "[ ]"} ${c.name}`).join("\n");
+    const input = await modal.prompt({
+      title: `Kategori Tugas — ${jname}`,
+      message: `Salin nomor urut kategori yang BOLEH dinilai, pisah koma. Kosong = SEMUA kategori.\n\nDaftar:\n${list}`,
+      initial: current.length > 0 ? categories.filter((c) => current.includes(c.id)).map((c) => c.order).join(",") : "",
+    });
+    if (input === null) return;
+    const orders = input
+      .split(/[,;\s]+/)
+      .map((s) => parseInt(s, 10))
+      .filter((n) => Number.isFinite(n));
+    const ids = orders.map((o) => categories.find((c) => c.order === o)?.id).filter(Boolean) as string[];
+    if (input.trim() && ids.length !== orders.length) {
+      toast("error", "Ada nomor kategori yang tidak dikenal");
+      return;
+    }
+    try {
+      await updateJudge(actor, eventId, id, { allowedCategories: ids });
+      toast("success", ids.length === 0 ? "Juri ini boleh menilai SEMUA kategori" : `Tugas disimpan: ${ids.length} kategori`);
     } catch (e) {
       toast("error", (e as Error).message);
     }
@@ -77,8 +154,17 @@ export default function JudgesTab({ actor }: { actor: string }) {
   const submittedByJudge = (judgeId: string): number =>
     dances.filter((d) => votes.some((v) => v.judgeId === judgeId && v.dance === d && v.locked)).length;
 
+  const catName = (id: string) => categories.find((c) => c.id === id)?.name ?? id;
+
   return (
     <div className="space-y-4">
+      {/* Mode PIN info */}
+      <section className={`rounded-2xl border p-4 text-sm font-bold ${pinModeOn ? "border-amber-300 bg-amber-50 text-amber-800" : "border-emerald-300 bg-emerald-50 text-emerald-800"}`}>
+        {pinModeOn
+          ? "Mode PIN AKTIF: juri wajib memasukkan PIN setelah memilih nomor juri. Ubah di tab Sesi bila ingin mode tanpa PIN."
+          : "Mode TANPA PIN: juri cukup kode lomba + memilih nomor juri + MASUK. Aktifkan PIN di tab Sesi bila perlu pengamanan tambahan."}
+      </section>
+
       {/* Tambah juri */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
         <h2 className="text-base font-extrabold text-slate-900">Tambah Juri</h2>
@@ -93,12 +179,12 @@ export default function JudgesTab({ actor }: { actor: string }) {
             />
           </div>
           <div className="w-28">
-            <label className="mb-1 block text-xs font-bold uppercase text-slate-500">PIN</label>
+            <label className="mb-1 block text-xs font-bold uppercase text-slate-500">PIN {pinModeOn ? "" : "(opsional)"}</label>
             <input
               value={pin}
               onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
               inputMode="numeric"
-              placeholder="1234"
+              placeholder={pinModeOn ? "1234" : "1234 / kosong"}
               className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-mono font-bold outline-none focus:border-brand-600"
             />
           </div>
@@ -111,8 +197,39 @@ export default function JudgesTab({ actor }: { actor: string }) {
             disabled={busy}
             className="rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-extrabold text-white hover:bg-brand-700 disabled:opacity-50"
           >
-            Tambah
+            {busy ? "Menyimpan..." : "Tambah"}
           </button>
+        </div>
+        <div className="mt-4 border-t border-slate-100 pt-3">
+          <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Buat cepat (bebas jumlah juri: 3, 5, 7, 10, 15, …)</label>
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="w-24">
+              <input
+                value={quickCount}
+                onChange={(e) => setQuickCount(e.target.value.replace(/\D/g, "").slice(0, 2))}
+                inputMode="numeric"
+                placeholder="mis. 6"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold outline-none focus:border-brand-600"
+              />
+            </div>
+            <div className="w-36">
+              <input
+                value={quickPin}
+                onChange={(e) => setQuickPin(e.target.value.replace(/\D/g, ""))}
+                inputMode="numeric"
+                placeholder={pinModeOn ? "PIN bersama" : "PIN bersama (opsional)"}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-mono font-bold outline-none focus:border-brand-600"
+              />
+            </div>
+            <button
+              onClick={doQuickAdd}
+              disabled={busy || !quickCount}
+              className="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-extrabold text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              Buat {quickCount ? `${quickCount} Juri` : "Juri"}
+            </button>
+            <span className="text-xs text-slate-500">Nama default &quot;Juri N&quot; — ubah per juri lewat tombol Nama.</span>
+          </div>
         </div>
       </section>
 
@@ -125,6 +242,7 @@ export default function JudgesTab({ actor }: { actor: string }) {
             const session = sessions.find((s) => s.judgeId === j.id);
             const submitted = submittedByJudge(j.id);
             const pendingConfirm = session && session.confirmed !== true;
+            const tasks = Array.isArray(j.allowedCategories) ? j.allowedCategories : [];
             return (
               <div
                 key={j.id}
@@ -146,6 +264,15 @@ export default function JudgesTab({ actor }: { actor: string }) {
                   />
                 </div>
 
+                <div className="mt-2 text-xs font-semibold text-slate-600">
+                  Tugas:{" "}
+                  {tasks.length === 0 ? (
+                    <b className="text-slate-700">semua kategori</b>
+                  ) : (
+                    <span className="text-brand-700">{tasks.map(catName).join(", ")}</span>
+                  )}
+                </div>
+
                 {pendingConfirm && (
                   <div className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs font-bold text-amber-800">
                     Juri baru menunggu konfirmasi
@@ -154,29 +281,39 @@ export default function JudgesTab({ actor }: { actor: string }) {
 
                 {activeRound && dances.length > 0 && (
                   <div className="mt-2 text-xs font-semibold text-slate-600">
-                    Kiriman ronde aktif: <b className="text-brand-700">{submitted}/{dances.length}</b> dansa {submitted === dances.length ? "✓" : ""}
+                    Kiriman ronde aktif: <b className="text-brand-700">{submitted}/{dances.length}</b> dance {submitted === dances.length ? "✓" : ""}
                   </div>
                 )}
 
                 <div className="mt-3 flex flex-wrap gap-1.5">
-                  <button onClick={() => updateJudge(actor, eventId, j.id, { active: !j.active }).then(() => toast("success", j.active ? "Juri dinonaktifkan" : "Juri diaktifkan"))} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">
+                  <button
+                    onClick={() =>
+                      updateJudge(actor, eventId, j.id, { active: !j.active })
+                        .then(() => toast("success", j.active ? "Juri dinonaktifkan" : "Juri diaktifkan"))
+                        .catch((e) => toast("error", e.message))
+                    }
+                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50"
+                  >
                     {j.active ? "Nonaktifkan" : "Aktifkan"}
                   </button>
-                  <button onClick={() => doRename(j.id, j.name)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">
-                    Nama
-                  </button>
-                  <button onClick={() => doPin(j.id, j.name)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">
-                    PIN
-                  </button>
+                  <button onClick={() => doRename(j.id, j.name)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Nama</button>
+                  <button onClick={() => doTasks(j.id, j.name, tasks)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Tugas</button>
+                  <button onClick={() => doPin(j.id, j.name)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">PIN</button>
                   <button onClick={() => doReorder(j.id, -1)} className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-bold hover:bg-slate-50">↑</button>
                   <button onClick={() => doReorder(j.id, 1)} className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-bold hover:bg-slate-50">↓</button>
                   {session && pendingConfirm && (
-                    <button onClick={() => confirmSession(actor, eventId, session.id, j.id).then(() => toast("success", "Sesi dikonfirmasi"))} className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700">
+                    <button
+                      onClick={() => confirmSession(actor, eventId, session.id, j.id).then(() => toast("success", "Sesi dikonfirmasi")).catch((e) => toast("error", e.message))}
+                      className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+                    >
                       Konfirmasi
                     </button>
                   )}
                   {session && (
-                    <button onClick={() => revokeSession(actor, eventId, session.id, j.id).then(() => toast("success", "Sesi dicabut"))} className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100">
+                    <button
+                      onClick={() => revokeSession(actor, eventId, session.id, j.id).then(() => toast("success", "Sesi dicabut")).catch((e) => toast("error", e.message))}
+                      className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100"
+                    >
                       Cabut Sesi
                     </button>
                   )}
@@ -187,6 +324,11 @@ export default function JudgesTab({ actor }: { actor: string }) {
               </div>
             );
           })}
+        {judges.length === 0 && (
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500 md:col-span-2 xl:col-span-3">
+            Belum ada juri. Tambah satu per satu atau pakai &quot;Buat cepat&quot;.
+          </div>
+        )}
       </section>
     </div>
   );

@@ -1,273 +1,201 @@
-# Dancesport E-Judging & Scrutineering (Next.js + Firebase Spark)
+# Dancesport E-Judging & Scrutineering (Next.js + Firebase Spark) — v3.0.0
 
-Aplikasi full-stack TypeScript untuk penilaian dansa olahraga:
+Aplikasi full-stack TypeScript untuk penilaian dansa olahraga (E-Judging & Scrutineering):
 
-- **Operator (admin/scrutineer)** — pengatur utama lomba: event, juri, kategori, peserta, ronde, eliminasi, hasil, audit.
-- **Juri** — menilai lewat tablet/HP: kode lomba + nomor juri + PIN, autosave realtime, tahan refresh & offline.
+- **Operator (admin/scrutineer)** — pengatur utama lomba: event, juri, kategori, peserta, ronde, eliminasi, hasil, cetak/ekspor, publikasi, audit.
+- **Juri** — menilai lewat tablet/HP: **kode lomba → pilih nomor juri → (PIN bila diaktifkan) → MASUK**, autosave realtime, tahan refresh & offline.
 - **Layar publik** `/live/{eventId}` — hanya baca, menampilkan hasil yang dipublikasikan operator.
 
-Semua perangkat **realtime lewat `onSnapshot`** (tanpa polling, tanpa tombol sinkronkan, tanpa BroadcastChannel).
-Berjalan penuh di **paket gratis Firebase Spark** — **tanpa Cloud Functions, tanpa Blaze**. Logika kritis
-(login juri, eliminasi, finalisasi, rollback) dijalankan sebagai **transaksi Firestore dari klien** dan
-dijaga **Firestore Rules**.
+Semua perangkat **realtime lewat `onSnapshot`** (tanpa polling, tanpa tombol sinkronkan).
+Berjalan penuh di **paket gratis Firebase Spark** — **tanpa Cloud Functions, tanpa Blaze**.
+Project Firebase: **danceeco-650ec**. Panduan singkat: lihat [`PANDUAN.md`](./PANDUAN.md);
+laporan audit & pengujian: [`LAPORAN-AUDIT-PENGUJIAN.md`](./LAPORAN-AUDIT-PENGUJIAN.md).
 
 ---
 
-## 1. Prasyarat
+## 1. Yang baru di v3.0.0 (Master Prompt V2)
+
+| Bagian V2 | Implementasi |
+| --- | --- |
+| B.2 Login juri 2 langkah | `/juri`: masukkan **KODE LOMBA** → tombol nomor juri (dibuat operator) → **MASUK**. PIN hanya diminta bila operator mengaktifkan mode PIN. |
+| B.2 PIN opsional | Toggle **Aktifkan/Matikan PIN** di tab Sesi (`events/{eid}.pinRequired`). Rules memvalidasi PIN server-side hanya saat mode aktif. |
+| B.2 Jumlah juri bebas | Tambah satu per satu atau **Buat cepat N juri** (Juri 1..N, PIN bersama opsional). Nama/nomor bebas diubah. |
+| B.2 Kategori tugas juri | Tab Juri → **Tugas**: pilih kategori yang boleh dinilai (kosong = semua). Divalidasi **rules**, bukan cuma UI. |
+| B.2 Ambil alih sesi aman | `judgeSlots/{judgeId}`: perangkat baru menimpa slot; perangkat lama otomatis kehilangan hak tulis + ditandai di layar. Mengirim nilai dengan identitas juri lain **ditolak rules** (anti-spoofing). |
+| C Data event | Tanggal, lokasi, deskripsi, kode lomba, dan **5 status event**: Draft / Persiapan / Berlangsung / Selesai / Dipublikasikan. |
+| D Kategori dari dokumen | **116 baris** dokumen "nama kategori.doc" tertanam sebagai katalog + `seed-firebase.js`. Tombol **Impor dari Katalog** (pilih semua/sebagian, idempoten). Ejaan asli dipertahankan (`Syncronize`, `Solo Resing Star`); nama bisa diedit setelah impor. |
+| D Relasi kategori-dance | Baris bernama sama dikelompokkan jadi satu kategori multi-dance (mis. Solo Amateur = 10 dance). Gabung/urai/urut/aktif-nonaktif/edit nama tersedia. |
+| E Master dance | Tab Kategori → **Master Dance**: aktif/nonaktif, ganti nama, urutan, tambah dance baru, hapus (terproteksi bila masih dipakai). |
+| F Peserta | Nomor dada **otomatis/manual**, impor massal, pencarian, filter status, riwayat penilaian per peserta, hapus massal (checkbox). |
+| G Penilaian & rekap | Kartu peserta tap-to-recall, kuota ronde, konfirmasi kirim, kunci anti-dobel, pemulihan refresh, rekap tanda per juri, status juri (Menunggu / Sebagian / Semua / Terkunci). |
+| H Ronde & eliminasi | Ronde bebas, kuota, buka/tutup, gerbang eliminasi 3 lapis + tie-break (loloskan semua/gugurkan/pilih manual), **Reset Ronde**, rollback, ronde berikutnya otomatis. |
+| I Multi-dance | Penilaian terpisah per dance; hasil final gabungan **Rule 10/11 (Skating System)**; kategori kembar nama digabung via groupKey. |
+| K Tombol status | Semua tombol mutasi punya **loading state**, toast gagal bila Firestore menolak, dan status diambil dari listener Firestore (bukan teks lokal). |
+| L Penghapusan | Checkbox pilih satu/banyak/semua (kategori & peserta), hapus massal berkonfirmasi, kategori bersuara **ditolak otomatis** (riwayat aman), Reset terpisah per ronde. |
+| M Cetak & ekspor | **Cetak Hasil (A4/PDF)**, **Cetak Rekap Juri**, **Cetak Daftar Peserta**, **Export CSV**, **Export Excel (.xls)**, Publikasi + **Batalkan Publikasi**. Laporan memuat identitas event, tanggal cetak, watermark penyelenggara. |
+| O Seed & rules | `seed-firebase.js` (preview/apply, idempoten, laporan jumlah) + `firestore.rules` v3 (PIN opsional, slot, tugas juri, master dance, katalog, publik read-only). |
+
+Fitur lama yang tetap dipertahankan: transaksi eliminasi 3 lapis, rollback, audit log, edit skor dengan alasan, tab Debug & probe rules, PWA, anti-salin, wake lock, layar penuh, status sinkronisasi realtime.
+
+---
+
+## 2. Prasyarat
 
 - Node.js 18+ dan npm
-- Akun Firebase dengan project **danceeco-650ec** (sudah ada)
-- Firebase CLI untuk deploy rules: `npx firebase-tools login` (sekali)
+- Akun Firebase project **danceeco-650ec** (sudah ada)
 
-## 2. Siapkan Firebase Console (sekali)
+## 3. Siapkan Firebase Console (sekali)
 
-1. **Authentication → Sign-in method** → aktifkan:
-   - **Email/Password** (untuk operator)
-   - **Anonymous** (untuk tablet juri)
+1. **Authentication → Sign-in method** → aktifkan **Email/Password** (operator) dan **Anonymous** (tablet juri).
 2. **Firestore Database** → buat database (mode produksi, lokasi terdekat).
-3. **Project settings → Service accounts → Generate new private key** → simpan sebagai
-   `serviceAccountKey.json` di root proyek ini (sudah masuk `.gitignore`).
-
-## 3. Isi file environment
-
-`.env.local` sudah terisi config Firebase proyek ini:
-
-```
-NEXT_PUBLIC_FIREBASE_API_KEY=...
-NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=danceeco-650ec.firebaseapp.com
-NEXT_PUBLIC_FIREBASE_PROJECT_ID=danceeco-650ec
-...
-```
-
-`.env.setup` berisi kredensial operator pertama (jangan di-commit):
-
-```
-ADMIN_EMAIL=gdeyudi86@gmail.com
-ADMIN_PASSWORD=yudi123
-```
-
-Password **tidak** disimpan di Firestore atau kode — hanya di Firebase Auth (ter-hash).
+3. **Authentication → Settings → Authorized domains** → tambahkan domain aplikasi (mis. `danceesport-judging.vercel.app`).
 
 ## 4. Jalankan
 
 ```bash
 npm install
-npm run setup             # OPSIONAL (hanya PC): buat akun operator + collection awal + cek rules
-npm run deploy:firebase   # deploy firestore.rules + firestore.indexes.json (alternatif: panel "Pasang Rules" di /operator)
-npm run dev               # http://localhost:3000
+npm run dev                    # http://localhost:3000
 ```
 
-**Login operator sekarang otomatis (tanpa npm run setup):** begitu login pertama berhasil,
-aplikasi langsung membuat dokumen `admins/{uid}` (klaim diri sendiri, dijaga rules — hanya akun
-ber-email yang bisa, juri anonim tidak). Bila Firestore Rules belum terpasang di server, halaman
-login menampilkan **panel "Pasang Rules"**: tombol **Salin Rules** → tempel di Firebase Console →
-Firestore Database → Rules → **Publish** → tap **Coba Lagi**. Semuanya bisa dari HP.
+**Login operator otomatis:** akun Email/Password pertama yang login di `/operator` langsung
+terdaftar di collection `admins` (klaim diri, dijaga rules). Bila rules server masih versi lama,
+halaman login menampilkan panel **"Pasang Rules"**: **Salin Rules** → Firebase Console →
+Firestore → Rules → **Publish** → **Coba Lagi**. Semua bisa dari HP.
 
-`npm run setup` (jika dijalankan dari PC) tetap melakukan:
-1. membuat/memperbarui akun operator dari `.env.setup`,
-2. menulis `admins/{uid}` lebih awal,
-3. membuat `events/__bootstrap` (dokumen teknis agar collection langsung ada; diabaikan aplikasi),
-4. memeriksa provider Email/Password & Anonymous (memberi petunjuk bila belum aktif),
-5. memeriksa apakah rules ter-deploy sama dengan `firestore.rules` lokal.
+Deploy rules dari komputer:
 
-**Tidak ada seeding** kategori/peserta/juri — semuanya dibuat operator di aplikasi, dan script
-**tidak mengubah data produksi yang sudah ada**.
+```bash
+npm run deploy:firebase        # firestore.rules + firestore.indexes.json
+```
 
-## 5. Alur kerja operator
+> **PENTING setelah update ke v3:** deploy rules v3, lalu semua tablet juri **login ulang**
+> (sesi lama tidak memegang slot juri sehingga tidak bisa mengirim nilai — ini mekanisme
+> keamanan baru, bukan bug).
 
-1. **Login** `/operator` dengan email & password dari `.env.setup`.
-2. **+ Event** → nama + kode lomba unik (dipakai juri untuk login).
-3. Tab **Juri** → tambah juri (nomor otomatis, PIN 4–6 angka). Konfirmasi sesi juri baru bila perlu.
-4. Tab **Kategori** → buat kategori, pilih dansa (C, R, S, J, PD, W, T, SF, QS, VW — maks 5).
-   Nomor urut otomatis sesuai waktu dibuat; bisa digeser ↑/↓. Nama kembar ditawari **gabung** atau **pisah**.
-5. Tab **Peserta** → tambah manual atau **Impor Massal** (tempel Excel/CSV: `no dada,nama`).
-   No. dada unik per kategori. Hapus ditolak otomatis bila kategori sudah punya suara.
-6. Tab **Ronde & Eliminasi** → aktifkan kategori → buat ronde (kuota otomatis; Final otomatis 6 besar)
-   → **Buka** (semua tablet ikut pindah otomatis) → pantau tab **Monitor** → **Tutup** → jalankan **Gerbang Eliminasi**.
-7. Tab **Hasil & Rekap** → Export CSV / Cetak / **Publikasi** ke layar publik. Edit skor wajib alasan (audit).
-8. Tab **Audit** → jejak semua perubahan penting (siapa, kapan, sebelum/sesudah).
-9. Tab **Pengaturan** → ganti password, tambah operator, tabel poin final, salin tautan `/live`.
+## 5. Seed katalog kategori (opsional, disarankan)
+
+```bash
+node seed-firebase.js                      # PREVIEW: laporan tanpa menulis
+node seed-firebase.js --apply              # tulis katalog 116 baris + master dance ke Firestore
+node seed-firebase.js --apply --force      # tulis ulang katalog
+node seed-firebase.js --apply --with-demo-event=DANCECO026 --judges=6 --pin=1234
+```
+
+Butuh `serviceAccountKey.json` (Firebase Console → Project settings → Service accounts).
+Seed **tidak berjalan otomatis** dari website dan **tidak menimpa** data yang sudah ada.
+
+**Alternatif tanpa komputer:** login operator → tab **Kategori** → **Impor dari Katalog**
+→ impor semua (38 kelompok / 116 baris). Hasilnya sama.
+
+## 6. Alur kerja operator
+
+1. **+ Event** → nama + kode lomba (dipakai juri). Lengkapi tanggal/lokasi di tab **Sesi**; atur **mode PIN** di sini juga.
+2. Tab **Juri** → tambah juri (atau Buat cepat N juri). Atur **Tugas** (kategori yang boleh dinilai) bila perlu.
+3. Tab **Kategori** → **Impor dari Katalog** (semua kategori resmi masuk sekali klik). Kelola **Master Dance** di bagian bawah tab yang sama.
+4. Tab **Peserta** → pilih kategori → tambah (nomor otomatis) atau **Impor Massal** (`no dada,nama`).
+5. Tab **Ronde & Eliminasi** → kategori aktif → **Buat Ronde** (kuota otomatis; Final 6 besar) → **Buka** → pantau **Monitor** → **Tutup** → **Gerbang Eliminasi** (checklist + putus seri + konfirmasi). Lolos otomatis masuk ronde berikutnya.
+6. Tab **Hasil & Rekap** → pilih kategori+ronde → hasil (recall / Rule 10/11) → **Cetak Hasil (A4/PDF)** / **Export CSV / Excel** → **Publikasi** (bisa dibatalkan).
+7. Tab **Audit** → jejak semua perubahan penting. Tab **Pengaturan** → ganti password, tambah operator, tabel poin, tautan `/live`. Tab **Debug** → diagnostik & perbaikan.
 
 ### Gerbang eliminasi (3 lapis)
 
 1. UI menonaktifkan tombol;
-2. transaksi Firestore **membaca ulang semua suara di dalam transaksi** dan menolak bila:
-   ronde belum `closed`, ada juri aktif yang belum mengirim (semua dansa), suara masih 0,
-   ada peserta tanpa nilai lengkap, atau seri di garis kuota belum diputuskan;
-3. Firestore Rules menolak perubahan status peserta ke `eliminated` bila ronde yang dirujuk bukan `closed`.
+2. transaksi Firestore membaca ulang semua suara di dalam transaksi dan menolak bila: ronde belum `closed`, ada juri aktif belum mengirim (semua dance), suara 0, peserta tanpa nilai lengkap (final), atau seri di garis kuota belum diputuskan;
+3. rules menolak perubahan status peserta ke `eliminated` bila ronde yang dirujuk bukan `closed`.
 
-Checklist pra-eliminasi (centang hijau/merah), layar putus-seri (loloskan semua / gugurkan semua /
-pilih manual), konfirmasi "Saya sudah memeriksa hasilnya", dan **rollback** dengan audit sudah tersedia.
-Peserta gugur **tidak pernah dihapus** — hanya status `eliminated` + `eliminatedInRoundId`.
+Peserta gugur **tidak pernah dihapus** — hanya `status: eliminated` + `eliminatedInRoundId` (rollback tersedia).
 
-## 6. Tablet juri
+## 7. Tablet juri
 
-- Masuk `/juri`: **kode lomba + nomor juri + PIN** (Firebase Anonymous Auth).
-- Pilihan tersimpan otomatis per ketukan (debounce ±300 ms) ke `drafts/{judgeId}_{dance}`
-  dan dicadangkan di **IndexedDB**.
-- Refresh / tablet mati / koneksi putus → **pilihan pulih otomatis**
-  ("Dipulihkan: N peserta"). Snapshot dari perangkat lain tidak menimpa edit lokal yang belum tersimpan.
-- Indikator: `Tersimpan` · `Menyimpan...` · `Gagal menyimpan (dicoba ulang otomatis)`; chip koneksi di header menampilkan
-  `fromCache`/`hasPendingWrites`.
-- **Kirim** mengunci suara (`locked: true`). Multi-dansa: nilai per dansa; tetap bisa mundur selama belum dikunci.
-- Batas pilihan = kuota ronde. Final: setiap peserta satu rank unik (Rule 10/11 dihitung sistem).
-- Toggle tampil/sembunyi nama, **Wake Lock** (layar tidak tidur), mode **layar penuh**.
-- Perpindahan kategori/ronde/dansa oleh operator otomatis mengikuti ke semua tablet.
+1. Buka `/juri` → masukkan **KODE LOMBA** → **Cari**.
+2. Pilih nomor juri dari tombol yang tampil (nomor nonaktif tampil coret).
+3. Bila mode PIN aktif → isi PIN → **MASUK**.
+4. Pilih dance (tab di header, multi-dance), ketuk kartu peserta untuk recall (atau nomori pada Final), **Kirim** → terkunci.
+5. Refresh/tablet mati → pilihan pulih otomatis (IndexedDB + autosave draft).
+6. Bila nomor juri diambil alih perangkat lain, tablet ini otomatis terkunci dengan pemberitahuan.
 
-## 7. Hasil & kategori kembar nama
-
-- Kategori dengan nama sama (setelah normalisasi) punya `groupKey` sama → tampil sebagai **satu hasil**;
-  poin final dijumlahkan per nomor dada lintas kategori kembar. Gabung/urai manual (tercatat di audit).
-- Poin final default: tempat 1–6 = 7,5,4,3,2,1 (dapat diubah di Pengaturan).
-- Penyisihan–Semi Final: **total tanda recall**. Final satu dansa: **Skating System Rule 10**;
-  multi-dansa: **Rule 11** (total tempat + pemutus seri mayoritas tempat agregat, lengkap dengan dead heat).
-
-## 8. Proteksi anti-salin (semua halaman)
-
-- CSS global `user-select:none`, `-webkit-touch-callout:none`; teks tidak bisa diblok; klik kanan / tekan lama
-  tidak memunculkan menu Salin/Bagikan/Cari; gambar tidak bisa diseret.
-- Hook `useAntiCopy`: blokir `contextmenu/copy/cut/selectstart/dragstart`; di desktop juga Ctrl/Cmd + C, X, A, U, S, P
-  di luar kolom ketik.
-- Pengecualian wajib: `input`, `textarea`, `contenteditable` tetap bisa mengetik & menempel (impor massal).
-- `<meta name="format-detection" content="telephone=no, address=no, email=no">` — nomor dada tidak jadi link telepon.
-- Tombol milik aplikasi (Export CSV, Cetak, Salin Tautan) tetap berfungsi.
-- **Catatan jujur:** ini pencegahan di sisi tampilan. Screenshot dan DevTools tidak bisa dicegah.
-
-## 9. Model data (granular)
+## 8. Model data
 
 ```
+catalog/categories                      katalog resmi 116 baris + 38 kelompok (seed)
+catalog/dances                          master dance (seed)
 events/{eventId}
-  name, code, status, activeCategoryId, activeRoundId, pointsTable, createdAt
-events/{eventId}/counters/main              nextCategoryOrder, nextParticipantOrder (dipakai di transaksi)
-events/{eventId}/judges/{judgeId}           name, order, active, lastSeen, online
-events/{eventId}/private/judgePins          map judgeId -> PIN  (hanya operator)
-events/{eventId}/judgeSessions/{uid}        judgeId, pin, confirmed, lastSeen  (sesi juri per perangkat)
-events/{eventId}/categories/{catId}         name, normalizedName, groupKey, order, dances[]
-  .../participants/{bib}                    bib, name, order, status, eliminatedInRoundId
-  .../rounds/{roundId}                      type, index, quota, status, advancedBibs, eliminatedBibs, version
-    .../drafts/{judgeId}_{dance}            recall[], ranking{}, updatedAt   (autosave)
-    .../votes/{judgeId}_{dance}             recall[], ranking{}, submittedAt, locked
-events/{eventId}/auditLogs/{logId}          actor, action, detail, before, after, createdAt
-events/{eventId}/published/{docId}          hasil yang dipublikasikan (dibaca publik)
-admins/{uid}                                email, role:"operator", active
+  name, code, status(draft|persiapan|berlangsung|selesai|publikasi),
+  activeCategoryId, activeRoundId, pointsTable, date, location, description, pinRequired
+  dances/{code}                          code, name, active, order (master dance per event)
+  judges/{judgeId}                       name, order, active, allowedCategories[], lastSeen, online
+  private/judgePins                      map judgeId -> PIN (hanya operator)
+  judgeSessions/{uid}                    judgeId, pin?, confirmed, lastSeen (sesi per perangkat)
+  judgeSlots/{judgeId}                   uid, at — slot sesi aktif (anti-spoofing & takeover)
+  categories/{catId}                     name, normalizedName, groupKey, order, dances[], active, sourceLines[]
+    participants/{bib}                   bib, name, order, status, eliminatedInRoundId
+    rounds/{roundId}                     type, index, quota, status, advancedBibs, eliminatedBibs, version
+      drafts/{judgeId}_{dance}           recall[], ranking{}, updatedAt (autosave)
+      votes/{judgeId}_{dance}            recall[], ranking{}, submittedAt, locked
+  auditLogs/{logId}                      actor, action, detail, before, after, createdAt
+  published/{docId}                      hasil yang dipublikasikan (dibaca publik)
+admins/{uid}                            email, role:"operator", active
 ```
 
-Semua tulisan kecil & spesifik (`setDoc/updateDoc/writeBatch/runTransaction`), pakai `serverTimestamp()`,
-tidak pernah menimpa seluruh state. Ronde punya field `version` untuk mencegah dua operator saling menimpa.
+### Ringkasan rules v3
 
-### Keamanan rules (ringkas)
+- Operator: akses penuh hanya bila uid ada di `admins/{uid}` dan `active == true`.
+- Juri: baca event/kategori/peserta/ronde; tulis **hanya** draft/votes miliknya,
+  **hanya saat ronde `open`**, **hanya dari perangkat pemegang slot** nomor juri tersebut,
+  **hanya pada kategori yang ditugaskan**; PIN divalidasi rules saat mode PIN aktif;
+  suara `locked` tidak bisa diubah juri (operator bisa membuka kunci).
+- Publik: hanya `events/{eid}/published` yang boleh dibaca tanpa login; tidak ada write publik.
+- `catalog/*` hanya untuk operator.
 
-- Operator: akses penuh hanya jika uid ada di `admins/{uid}` dan `active == true`.
-- Juri: baca event/kategori/peserta/ronde; tulis **hanya** `drafts` & `votes` miliknya
-  (`judgeId` divalidasi terhadap `judgeSessions/{uid}`), **hanya saat ronde `open`**;
-  suara yang `locked` tidak bisa diubah juri (operator bisa membuka kunci).
-- Login juri: PIN diverifikasi **oleh rules** terhadap `private/judgePins` (juri tidak pernah bisa membaca PIN siapa pun).
-- Publik: hanya `events/{eid}/published` yang boleh dibaca tanpa login.
-- Tidak ada `allow read, write: if true` untuk data lomba di mana pun.
-
-## 10. Hemat kuota Spark (50 rb baca / 20 rb tulis per hari)
-
-- **Satu listener per collection** pada satu waktu (operator ±9 listener, tablet juri ±6).
-- Draft juri di-debounce 300 ms; tanpa polling; tanpa sinkron ulang berkala.
-- Heartbeat juri setiap 90 detik **hanya saat layar terlihat** → ±1.900 tulis/juri/hari penuh; jauh di bawah batas.
-- Rules evaluation tidak dihitung sebagai baca dokumen.
-- Pemakaian realistis 1 hari kejuaraan (6 juri, 100 peserta, 8 kategori): ribuan baca, ratusan–ribuan tulis → **aman**.
-
-## 11. Pengujian
+## 9. Pengujian
 
 ```bash
-npm test          # unit test penilaian & gerbang eliminasi (Vitest)
-npm run test:rules  # tes Rules di Firebase Emulator (butuh emulator: npx firebase-tools emulators:start)
+npm test            # unit: scoring, eliminasi, katalog 116 baris, parity rules snippet (Vitest)
+npm run test:rules  # tes rules di Firebase Emulator (butuh Java; dilewati otomatis tanpa emulator)
 ```
 
-Unit test mencakup: recall multi-dansa, seri garis kuota, Rule 10 (kaskade + dead heat),
-Rule 11 (total, pemutus mayoritas, seri dipertahankan), gerbang eliminasi (ronde belum closed,
-juri belum kirim, peserta belum lengkap, seri belum diputuskan, peserta gugur tidak dihapus).
-Tes Rules mencakup: PIN salah ditolak, juri tidak bisa menulis suara juri lain, tidak bisa menulis
-saat ronde tutup, suara locked tidak bisa diubah juri, publik hanya bisa baca `published`.
+Hasil: **28/28 unit + 15/15 rules (emulator)** — rincian di `LAPORAN-AUDIT-PENGUJIAN.md`.
 
-## 12. Kriteria lulus (sesuai spesifikasi)
+## 10. Deploy ke Vercel (SUDAH AKTIF)
 
-- ✅ Dua HP berbeda melihat perubahan operator secara langsung (semua layar `onSnapshot`).
-- ✅ Juri refresh di tengah memilih → pilihan kembali utuh (IndexedDB + persistent cache + banner "Dipulihkan").
-- ✅ Eliminasi ditolak saat nilai masih 0 atau juri belum lengkap (checklist + transaksi + rules).
-- ✅ Peserta gugur tidak hilang dari database (status `eliminated`, bukan delete; rollback tersedia).
-- ✅ Kategori kembar nama tampil sebagai satu hasil dengan satu poin (groupKey + penggabungan poin).
-- ✅ Kategori & peserta baru tampil sesuai urutan pembuatan (counters + transaksi).
-- ✅ Admin masuk dengan gdeyudi86@gmail.com / yudi123 dan **otomatis terdaftar** di collection `admins` pada login pertama (klaim diri, tanpa `npm run setup`).
-- ✅ Tekan lama / klik kanan tidak memunculkan menu salin di HP maupun desktop (CSS + hook, pengecualian kolom ketik).
-- ✅ Seluruh aplikasi berjalan di paket Spark tanpa Cloud Functions.
-
-## 13. PWA
-
-Manifest + service worker sederhana disertakan (shell offline, cache aset statis).
-Install di tablet: buka `/juri` di Chrome → "Tambahkan ke layar utama".
-
-## 14. Yang dibuang dari versi lama
-
-Seed 115 kategori, `seedAll17SessionsToFirestore`, `syncAllNow`, `BroadcastChannel`, mirror localStorage
-sebagai sumber data, `_SESSION_REGISTRY`, `deletedCatIds`, password admin hardcoded, `runJudgeSimulation`
-dan satu file HTML raksasa — semuanya tidak ada di versi ini. Fitur lama yang berfungsi tetap ada:
-empat ronde, kuota, multi-dansa maks 5, toggle nama, edit skor admin (dengan alasan), export CSV, audit log.
-
-## 15. Struktur proyek
-
-```
-├── firestore.rules            # rules ketat (operator/juri/publik)
-├── firestore.indexes.json
-├── firebase.json
-├── scripts/setup.ts           # npm run setup
-├── src/
-│   ├── app/                   # / (lobby), /operator, /juri, /live/[eventId]
-│   ├── components/operator/   # dashboard + 9 tab
-│   ├── components/judge/      # tablet juri
-│   ├── hooks/                 # useAntiCopy, useWakeLock/useFullscreen
-│   └── lib/                   # firebase, types, scoring, elimination, actions, eventContext, syncStatus
-├── tests/                     # vitest (scoring, elimination) + tes rules emulator
-└── public/                    # manifest, sw.js, icons
-```
-
-## 16. Deploy ke Vercel (SUDAH AKTIF)
-
-- **Repo GitHub**: `saputraamanah999-dotcom/danceesport-judging` (branch `main`) — setiap push otomatis di-build & deploy Vercel.
+- **Repo GitHub**: `saputraamanah999-dotcom/danceesport-judging` (branch `main`) — setiap push otomatis build & deploy.
 - **URL produksi**: `https://danceesport-judging.vercel.app`
-- **Env**: config web Firebase bersifat publik & dilindungi rules; nilai fallback sudah tertanam di `src/lib/firebase.ts` sehingga build tidak pernah gagal walau tanpa Environment Variables. File `.env.production` **tidak lagi di-commit** (sesuai permintaan) — untuk override, isi Environment Variables di Vercel → Project → Settings. Contoh struktur variabel ada di dokumentasi, tidak perlu file .env di repo.
+- Config web Firebase bersifat publik & dilindungi rules; fallback tertanam di `src/lib/firebase.ts` sehingga build Vercel jalan tanpa Environment Variables.
+- **Wajib sekali:** matikan **Deployment Protection (SSO)** di Vercel, dan daftarkan domain ke Firebase Auth (Authorized domains).
 
-**Dua langkah WAJIB di dashboard (sekali):**
-
-1. **Matikan Deployment Protection (SSO)** — tanpa ini pengunjung dialihkan ke login Vercel dan tablet juri tidak bisa masuk:
-   - Vercel → Project `danceesport-judging` → **Settings → Deployment Protection** → matikan **SSO Protection** (juga Standard Protection bila ada).
-2. **Daftarkan domain ke Firebase Auth**:
-   - Firebase Console → Authentication → Settings → **Authorized domains** → Add domain → `danceesport-judging.vercel.app`.
-
-> Catatan: di akun Vercel ini ada 3 proyek kembar (`danceesport-judging`, `danceesport-judgingg`, `danceesportt-judgingg`) yang semuanya terhubung ke repo yang sama. Cukup pertahankan **`danceesport-judging`**; hapus dua lainnya (Settings → General → Delete Project) agar build minutes tidak terbuang.
-
-## 17. Troubleshooting
+## 11. Troubleshooting
 
 | Gejala | Solusi |
 | --- | --- |
-| Buka URL Vercel → 404 / minta login Vercel | Deployment Protection (SSO) masih aktif — matikan di Settings → Deployment Protection (lihat bagian 16) |
-| `permission-denied` saat login operator / "mental" kembali ke login | Halaman login sekarang menampilkan panel **"Pasang Rules"**: Salin Rules → Firebase Console → Firestore → Rules → Publish → Coba Lagi. Sekali ini saja. |
-| Juri tidak bisa masuk | PIN salah / juri nonaktif / rules belum di-deploy |
-| Data tidak muncul realtime | Cek chip koneksi; pastikan Internet; Firestore persistent cache akan menyambung ulang sendiri |
-| `npm run test:rules` gagal | Jalankan emulator dulu: `npx firebase-tools emulators:start --only firestore` |
+| Login operator minta "Pasang Rules" | Panel sekali-klik: Salin Rules → Firebase Console → Publish → Coba Lagi. |
+| Juri bisa pilih tapi **tidak bisa kirim** setelah update v3 | Rules v3 belum ter-deploy ATAU sesi lama belum login ulang (slot juri). |
+| Juri tidak bisa masuk | Juri nonaktif / PIN salah saat mode PIN aktif / provider Anonymous belum diaktifkan. |
+| Popup cetak tidak muncul | Izinkan popup untuk situs ini; laporan terbuka di tab baru dan langsung memanggil print. |
+| Data tidak muncul realtime | Cek chip koneksi di header; Firestore persistent cache menyambung ulang sendiri. |
+| `npm run test:rules` gagal | Jalankan emulator dulu: `npx firebase-tools emulators:start --only firestore`. |
+
+## 12. Struktur proyek
+
+```
+├── firestore.rules            # rules v3 (operator/juri/publik + slot + tugas)
+├── firestore.indexes.json
+├── firebase.json
+├── seed-firebase.js           # seed katalog 116 baris + master dance (preview/apply)
+├── scripts/setup.ts           # npm run setup (opsional, PC)
+├── PANDUAN.md                 # panduan operator & juri
+├── LAPORAN-AUDIT-PENGUJIAN.md # audit + hasil pengujian
+├── src/
+│   ├── app/                   # / (lobby), /operator, /juri, /live/[eventId]
+│   ├── components/operator/   # dashboard + 10 tab
+│   ├── components/judge/      # tablet juri
+│   ├── hooks/                 # useAntiCopy, useWakeLock/useFullscreen
+│   └── lib/                   # firebase, types, scoring, elimination, actions,
+│                              # eventContext, categoryCatalog (116 baris), printReport
+├── tests/                     # vitest (scoring, elimination, catalog, rules snippet) + tes rules emulator
+└── public/                    # manifest PWA, sw.js, icons
+```
 
 ---
 
-## 18. Perbaikan 18 Desember 2026
-
-- **Bug login operator (bounce/"mental") diperbaiki**: penyebabnya bukan password — dokumen `admins/{uid}`
-  belum ada dan rules lama menolak membuatnya, sehingga aplikasi langsung signOut diam-diam. Sekarang:
-  login pertama **otomatis mendaftarkan operator** (klaim diri dijaga rules; juri anonim tidak bisa klaim),
-  dan bila rules belum terpasang, tampil **panel perbaikan sekali-klik** (Salin Rules → Publish → Coba Lagi)
-  lengkap dengan pesan error berbahasa manusia — tidak ada lagi pentalan tanpa penjelasan.
-- Teks footer login *"Akun operator dibuat oleh npm run setup"* dihapus.
-- `firestore.rules`: aturan klaim operator pertama (+ tes rules di emulator & tes parity snippet).
-- `.env.production` dikeluarkan dari repo (gitignore); config web Firebase memakai fallback publik
-  di `src/lib/firebase.ts` — build Vercel aman tanpa Environment Variables.
-- Pesan error login diperjelas (provider belum aktif, domain belum terdaftar, koneksi, dsb.),
-  versi aplikasi naik ke **v2.1.0** (terlihat di tab Debug & Perbaikan).
-
----
-
-Dibangun ulang dari nol sebagai pengganti satu file HTML — arsitektur granular, aman kuota, dan siap dipasang di tablet juri.
+Dibangun di atas arsitektur v2 yang sudah teruji — identitas sistem & watermark:
+**I Gede Yudi Septian Permana, S.Or., M.Pd** · Cloud Firestore Real-Time — **danceeco-650ec**.
