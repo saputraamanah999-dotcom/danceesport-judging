@@ -25,6 +25,7 @@ import MonitorTab from "./MonitorTab";
 import ResultsTab from "./ResultsTab";
 import AuditTab from "./AuditTab";
 import SettingsTab from "./SettingsTab";
+import DebugTab from "./DebugTab";
 
 const TABS = [
   { id: "sesi", label: "Sesi" },
@@ -36,6 +37,7 @@ const TABS = [
   { id: "hasil", label: "Hasil & Rekap" },
   { id: "audit", label: "Audit" },
   { id: "pengaturan", label: "Pengaturan" },
+  { id: "debug", label: "Debug" },
 ] as const;
 
 type TabId = (typeof TABS)[number]["id"];
@@ -196,6 +198,7 @@ export default function OperatorDashboard({ email }: { email: string }) {
             {tab === "hasil" && <ResultsTab actor={email} />}
             {tab === "audit" && <AuditTab />}
             {tab === "pengaturan" && <SettingsTab actor={email} eventId={current.id} />}
+            {tab === "debug" && <DebugTab actor={email} eventId={current.id} />}
           </EventProvider>
         )}
       </main>

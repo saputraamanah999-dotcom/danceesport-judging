@@ -10,9 +10,11 @@ export interface SyncStatus {
   online: boolean;
   fromCache: boolean;
   pendingWrites: boolean;
+  /** Timestamp (ms) snapshot onSnapshot terakhir - dipakai panel Debug. */
+  lastSnapshotAt: number;
 }
 
-let state: SyncStatus = { online: true, fromCache: false, pendingWrites: false };
+let state: SyncStatus = { online: true, fromCache: false, pendingWrites: false, lastSnapshotAt: 0 };
 const subs = new Set<() => void>();
 
 function emit() {
@@ -20,10 +22,9 @@ function emit() {
 }
 
 export function reportSnapshotMeta(fromCache: boolean, pendingWrites: boolean) {
-  let changed = false;
-  if (state.fromCache !== fromCache) { state = { ...state, fromCache }; changed = true; }
-  if (state.pendingWrites !== pendingWrites) { state = { ...state, pendingWrites }; changed = true; }
-  if (changed) emit();
+  // Selalu catat waktu snapshot terakhir (panel Debug menampilkan umur koneksi realtime)
+  state = { ...state, fromCache, pendingWrites, lastSnapshotAt: Date.now() };
+  emit();
 }
 
 function subscribe(cb: () => void): () => void {

@@ -658,3 +658,36 @@ export async function setOperatorActive(actor: string, eventId: string | null, u
     await logAudit(eventId, { actor, action: "OPERATOR_UBAH", detail: `Operator ${uid} ${active ? "diaktifkan" : "dinonaktifkan"}` });
   }
 }
+
+// ---------------------------------------------------------------------------
+// Debug & perbaikan (tab Debug)
+// ---------------------------------------------------------------------------
+
+/** Perbaiki counter urutan bila nilai tergeser (mis. import gagal di tengah). */
+export async function repairCounters(actor: string, eventId: string): Promise<{ nextCategoryOrder: number; nextParticipantOrder: number }> {
+  const db = getDb();
+  const cats = await getDocs(collection(db, "events", eventId, "categories"));
+  const maxCat = cats.docs.reduce((m, d) => Math.max(m, Number(d.data().order ?? 0)), 0);
+  const partSnaps = await Promise.all(
+    cats.docs.map((c) => getDocs(collection(db, "events", eventId, "categories", c.id, "participants")))
+  );
+  const maxPart = partSnaps.reduce((m, snap) => Math.max(m, ...snap.docs.map((d) => Number(d.data().order ?? 0))), 0);
+  const next = {
+    nextCategoryOrder: maxCat + 1,
+    nextParticipantOrder: maxPart + 1,
+  };
+  const counterSnap = await getDoc(doc(db, "events", eventId, "counters", "main"));
+  const current = counterSnap.exists() ? (counterSnap.data() as { nextCategoryOrder?: number; nextParticipantOrder?: number }) : {};
+  if ((current.nextCategoryOrder ?? 1) === next.nextCategoryOrder && (current.nextParticipantOrder ?? 1) === next.nextParticipantOrder) {
+    err("Counter sudah benar - tidak ada yang perlu diperbaiki");
+  }
+  await setDoc(doc(db, "events", eventId, "counters", "main"), next, { merge: true });
+  await logAudit(eventId, {
+    actor,
+    action: "DEBUG_COUNTER",
+    detail: `Counter diperbaiki: kategori ${current.nextCategoryOrder ?? 1}->${next.nextCategoryOrder}, peserta ${current.nextParticipantOrder ?? 1}->${next.nextParticipantOrder}`,
+    before: current,
+    after: next,
+  });
+  return next;
+}
