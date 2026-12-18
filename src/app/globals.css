@@ -1,0 +1,63 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ==================== ANTI-SALIN GLOBAL (C2) ====================
+   Tekan lama (HP/tablet) atau klik kanan (desktop) tidak memunculkan menu
+   Salin/Bagikan/Cari; teks tidak bisa diblok. Pengecualian: kolom ketik. */
+html, body, div, span, table, td, th, tr, p, h1, h2, h3, h4, h5, h6,
+button, ul, ol, li, section, article, header, footer, nav, main, label {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+html, body {
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: contain;
+}
+
+/* Pengecualian wajib: kolom ketik tetap bisa mengetik & menempel */
+input, textarea, [contenteditable="true"], select {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+img, svg {
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+
+button, a {
+  pointer-events: auto;
+}
+
+/* ==================== DASAR ==================== */
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==================== CETAK (PDF/print) ==================== */
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff !important;
+  }
+  .print-block {
+    box-shadow: none !important;
+    border-color: #94a3b8 !important;
+  }
+}
+
+/* Scrollbar halus untuk tabel monitor */
+.thin-scroll::-webkit-scrollbar {
+  height: 8px;
+  width: 8px;
+}
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}

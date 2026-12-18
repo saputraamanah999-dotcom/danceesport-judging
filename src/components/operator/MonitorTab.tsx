@@ -1,0 +1,118 @@
+"use client";
+
+import { useMemo } from "react";
+import { useEventData } from "@/lib/eventContext";
+
+/** Monitor live: tabel juri x peserta realtime (draft vs terkirim). */
+export default function MonitorTab() {
+  const { judges, participants, votes, drafts, activeCategory, activeRound } = useEventData();
+
+  const dances = activeCategory?.dances ?? [];
+  const sortedJudges = useMemo(() => [...judges].sort((a, b) => a.order - b.order), [judges]);
+  const sortedParts = useMemo(() => [...participants].sort((a, b) => a.order - b.order), [participants]);
+
+  if (!activeRound || !activeCategory) {
+    return (
+      <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+        Aktifkan kategori & ronde terlebih dahulu (tab Ronde &amp; Eliminasi) untuk memantau juri realtime.
+      </div>
+    );
+  }
+
+  const cellState = (judgeId: string, dance: string, bib: string): "vote" | "draft" | "none" => {
+    const v = votes.find((x) => x.judgeId === judgeId && x.dance === dance);
+    if (v) {
+      if (activeRound.type === "Final") return v.ranking?.[bib] != null ? "vote" : "none";
+      return (v.recall ?? []).includes(bib) ? "vote" : "none";
+    }
+    const d = drafts.find((x) => x.judgeId === judgeId && x.dance === dance);
+    if (d) {
+      if (activeRound.type === "Final") return d.ranking?.[bib] != null ? "draft" : "none";
+      return (d.recall ?? []).includes(bib) ? "draft" : "none";
+    }
+    return "none";
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-card">
+        <h2 className="text-base font-extrabold text-slate-900">
+          Monitor — {activeCategory.name} · Ronde {activeRound.index} {activeRound.type}
+        </h2>
+        <p className="mt-1 text-xs text-slate-500">
+          <span className="mr-3"><span className="mr-1 inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" />terkirim</span>
+          <span className="mr-3"><span className="mr-1 inline-block h-2.5 w-2.5 rounded-full bg-blue-500" />draft</span>
+          <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-full bg-slate-300" />belum</span>
+          Realtime tanpa refresh.
+        </p>
+      </div>
+
+      <div className="thin-scroll overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-card">
+        <table className="min-w-full text-xs">
+          <thead>
+            <tr className="border-b-2 border-slate-200 bg-slate-50">
+              <th className="sticky left-0 z-10 bg-slate-50 px-3 py-2 text-left font-extrabold uppercase text-slate-500">Juri</th>
+              {sortedParts.map((p) => (
+                <th key={p.id} className="px-2 py-2 font-mono font-extrabold text-slate-600">{p.bib}</th>
+              ))}
+              <th className="px-3 py-2 font-extrabold uppercase text-slate-500">Progres</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sortedJudges.flatMap((j) =>
+              dances.map((d, di) => {
+                const v = votes.find((x) => x.judgeId === j.id && x.dance === d);
+                const draft = drafts.find((x) => x.judgeId === j.id && x.dance === d);
+                const submittedCount =
+                  activeRound.type === "Final"
+                    ? sortedParts.filter((p) => v?.ranking?.[p.bib] != null).length
+                    : sortedParts.filter((p) => (v?.recall ?? []).includes(p.bib)).length;
+                const draftCount =
+                  activeRound.type === "Final"
+                    ? sortedParts.filter((p) => draft?.ranking?.[p.bib] != null).length
+                    : sortedParts.filter((p) => (draft?.recall ?? []).includes(p.bib)).length;
+                const target = activeRound.type === "Final" ? sortedParts.length : activeRound.quota;
+                return (
+                  <tr key={`${j.id}_${d}`} className="border-b border-slate-100">
+                    <td className="sticky left-0 z-10 bg-white px-3 py-2 text-left font-bold text-slate-700">
+                      {di === 0 && <span>{j.name}</span>}
+                      <span className="ml-2 font-mono text-[10px] font-extrabold text-slate-400">{d}</span>
+                    </td>
+                    {sortedParts.map((p) => {
+                      const s = cellState(j.id, d, p.bib);
+                      return (
+                        <td key={p.id} className="px-2 py-1.5 text-center">
+                          <span
+                            className={`inline-block h-3 w-3 rounded-full ${
+                              s === "vote" ? "bg-emerald-500" : s === "draft" ? "bg-blue-500" : "bg-slate-200"
+                            }`}
+                          />
+                        </td>
+                      );
+                    })}
+                    <td className="px-3 py-1.5 text-center font-extrabold">
+                      {v ? (
+                        <span className="text-emerald-600">terkirim {submittedCount}/{target}</span>
+                      ) : draft ? (
+                        <span className="text-blue-600">draft {draftCount}/{target}</span>
+                      ) : (
+                        <span className="text-slate-400">belum mulai</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+            {sortedJudges.length === 0 && (
+              <tr>
+                <td colSpan={sortedParts.length + 2} className="px-3 py-8 text-center text-slate-500">
+                  Belum ada juri terdaftar.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

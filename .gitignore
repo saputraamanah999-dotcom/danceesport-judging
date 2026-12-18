@@ -1,0 +1,25 @@
+# dependencies
+node_modules/
+
+# next
+.next/
+out/
+next-env.d.ts
+
+# env & secrets (JANGAN commit)
+.env.local
+.env.setup
+.env*.local
+serviceAccountKey.json
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+
+# keep examples
+!.env.example
+!.env.setup.example
+
+# misc
+.DS_Store
+*.tsbuildinfo
+coverage/

@@ -1,0 +1,385 @@
+"use client";
+
+/**
+ * Tablet Juri — tahan banting.
+ * Autosave per ketukan (debounce ~300 ms) + cadangan IndexedDB, pemulihan otomatis,
+ * indikator simpan, kirim yang mengunci suara, multi-dansa, wake lock, layar penuh.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { doc } from "firebase/firestore";
+import { onAuthStateChanged } from "firebase/auth";
+import { getAuthClient, getDb, isClient } from "@/lib/firebase";
+import { useLiveDoc } from "@/lib/useLiveQuery";
+import { EventProvider, useEventData } from "@/lib/eventContext";
+import { backupDraft, clearBackup, restoreDraft, saveDraft, submitVote, heartbeat, endSession, type DraftData } from "@/lib/judgeActions";
+import { useToast } from "@/components/Toast";
+import { useModal } from "@/components/Modal";
+import { SyncChip } from "@/components/SyncChip";
+import { useFullscreen, useWakeLock } from "@/hooks/useWakeLock";
+import type { JudgeSessionDoc } from "@/lib/types";
+
+interface Props {
+  eventId: string;
+  judgeId: string;
+  judgeName: string;
+}
+
+export default function JudgeTablet({ eventId, judgeId, judgeName }: Props) {
+  return (
+    <EventProvider eventId={eventId} scope="judge" judgeId={judgeId}>
+      <JudgeTabletInner eventId={eventId} judgeId={judgeId} judgeName={judgeName} />
+    </EventProvider>
+  );
+}
+
+function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
+  const { event, categories, participants, rounds, votes, drafts, activeCategory, activeRound, eventLoading } = useEventData();
+  const toast = useToast();
+  const modal = useModal();
+  const { active: wakeActive, toggle: toggleWake } = useWakeLock();
+  const { active: fsActive, toggle: toggleFs } = useFullscreen();
+
+  // UID anonim perangkat ini (dipakai untuk membaca sesi sendiri)
+  const [uid, setUid] = useState("");
+  useEffect(() => {
+    if (!isClient) return;
+    const unsub = onAuthStateChanged(getAuthClient(), (u) => setUid(u?.uid ?? ""));
+    return unsub;
+  }, []);
+  const sessionDocRef = useMemo(
+    () => (eventId && uid && isClient ? doc(getDb(), "events", eventId, "judgeSessions", uid) : null),
+    [eventId, uid]
+  );
+  const sessionLQ = useLiveDoc<JudgeSessionDoc>(sessionDocRef);
+  const needConfirm = sessionLQ.data ? sessionLQ.data.confirmed !== true : false;
+
+  const dances = activeCategory?.dances ?? [];
+  const [dance, setDance] = useState<string>("");
+  const [showNames, setShowNames] = useState(true);
+  const [recall, setRecall] = useState<Set<string>>(new Set());
+  const [ranking, setRanking] = useState<Record<string, number>>({});
+  const [restoredMsg, setRestoredMsg] = useState<string | null>(null);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "error">("idle");
+
+  const dirtyRef = useRef(false);
+  const appliedRemoteRef = useRef(0);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const roundId = activeRound?.id ?? null;
+  const isFinal = activeRound?.type === "Final";
+  const quota = activeRound?.quota ?? 0;
+  const sortedParts = useMemo(() => [...participants].sort((a, b) => a.order - b.order), [participants]);
+  const vote = votes.find((v) => v.dance === dance);
+  const locked = !!vote?.locked;
+  const remoteDraft = drafts.find((d) => d.id === `${judgeId}_${dance}`);
+
+  // Pilih dansa default: yang belum terkirim pertama
+  useEffect(() => {
+    if (dances.length === 0) return;
+    if (!dances.includes(dance)) {
+      const firstUnsent = dances.find((d) => !votes.some((v) => v.dance === d && v.locked)) ?? dances[0];
+      setDance(firstUnsent);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dances.join(",")]);
+
+  // Inisialisasi seleksi saat ronde/dansa berganti: coba pulihkan dari IndexedDB
+  useEffect(() => {
+    dirtyRef.current = false;
+    appliedRemoteRef.current = 0;
+    setRestoredMsg(null);
+    if (!roundId || !dance || !judgeId || !isClient) {
+      setRecall(new Set());
+      setRanking({});
+      return;
+    }
+    let alive = true;
+    (async () => {
+      const local = await restoreDraft(eventId, roundId, judgeId, dance);
+      if (!alive) return;
+      if (local) {
+        const count = isFinal ? Object.keys(local.ranking ?? {}).length : (local.recall ?? []).length;
+        setRestoredMsg(`Dipulihkan: ${count} peserta dipulihkan dari perangkat ini`);
+        setRecall(new Set(local.recall ?? []));
+        setRanking(local.ranking ?? {});
+        dirtyRef.current = true; // akan di-autosave (menimpa remote yang lebih lama)
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roundId, dance, judgeId]);
+
+  // Adopsi remote HANYA bila tidak ada perubahan lokal yang belum tersimpan
+  const remoteTs = remoteDraft?.updatedAt?.seconds ?? 0;
+  useEffect(() => {
+    if (dirtyRef.current) return;
+    if (remoteTs && remoteTs !== appliedRemoteRef.current && remoteDraft) {
+      appliedRemoteRef.current = remoteTs;
+      setRecall(new Set(remoteDraft.recall ?? []));
+      setRanking(remoteDraft.ranking ?? {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remoteTs]);
+
+  // Autosave debounce 300ms + cadangan IndexedDB per ketukan
+  const persist = useCallback(
+    (next: DraftData, immediate = false) => {
+      if (!roundId || !dance || !judgeId || !activeCategory) return;
+      void backupDraft(eventId, roundId, judgeId, dance, next);
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      const run = async () => {
+        setSaveState("saving");
+        try {
+          await saveDraft(eventId, activeCategory.id, roundId, judgeId, dance, next);
+          dirtyRef.current = false;
+          setSaveState("idle");
+        } catch {
+          setSaveState("error");
+        }
+      };
+      if (immediate) void run();
+      else debounceRef.current = setTimeout(run, 300);
+    },
+    [eventId, roundId, dance, judgeId, activeCategory]
+  );
+
+  // Heartbeat 90 detik saat layar terlihat
+  useEffect(() => {
+    if (!eventId) return;
+    const beat = () => {
+      if (document.visibilityState === "visible") void heartbeat(eventId);
+    };
+    void beat();
+    const t = setInterval(beat, 90_000);
+    return () => clearInterval(t);
+  }, [eventId]);
+
+  const tapRecall = (bib: string) => {
+    if (locked || needConfirm) return;
+    const next = new Set(recall);
+    if (next.has(bib)) next.delete(bib);
+    else {
+      if (quota > 0 && next.size >= quota) {
+        toast("warn", `Batas pilihan = kuota (${quota}). Lepas salah satu dulu.`);
+        return;
+      }
+      next.add(bib);
+    }
+    setRecall(next);
+    dirtyRef.current = true;
+    persist({ recall: [...next], ranking });
+  };
+
+  const tapRank = (bib: string) => {
+    if (locked || needConfirm) return;
+    const next = { ...ranking };
+    if (next[bib]) {
+      delete next[bib];
+    } else {
+      const used = new Set(Object.values(next));
+      let r = 1;
+      while (used.has(r)) r += 1;
+      next[bib] = r;
+    }
+    setRanking(next);
+    dirtyRef.current = true;
+    persist({ recall: [...recall], ranking: next });
+  };
+
+  const clearDance = async () => {
+    if (locked || needConfirm) return;
+    const ok = await modal.confirm({ title: "Kosongkan pilihan dansa ini?", danger: true, confirmLabel: "Kosongkan" });
+    if (!ok) return;
+    setRecall(new Set());
+    setRanking({});
+    dirtyRef.current = true;
+    persist({ recall: [], ranking: {} }, true);
+    if (roundId && dance) void clearBackup(eventId, roundId, judgeId, dance);
+  };
+
+  const rankedCount = Object.keys(ranking).length;
+  const canSubmit = isFinal ? sortedParts.length > 0 && rankedCount === sortedParts.length : true;
+
+  const doSubmit = async () => {
+    if (locked || needConfirm || !roundId || !dance || !activeCategory) return;
+    if (!canSubmit) {
+      toast("warn", isFinal ? `Nomori semua peserta dulu (${rankedCount}/${sortedParts.length})` : "");
+      return;
+    }
+    const ok = await modal.confirm({
+      title: "Kirim nilai?",
+      message: "Nilai dikirim & TERKUNCI. Perubahan hanya bisa setelah operator membuka kunci.",
+      confirmLabel: "Kirim",
+    });
+    if (!ok) return;
+    try {
+      const data: DraftData = { recall: [...recall], ranking };
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      dirtyRef.current = false;
+      await saveDraft(eventId, activeCategory.id, roundId, judgeId, dance, data);
+      await submitVote(eventId, activeCategory.id, roundId, judgeId, dance, data);
+      toast("success", `Dansa ${dance} terkirim`);
+      // Lanjut ke dansa berikutnya yang belum terkirim
+      const nextUnsent = dances.find((d) => d !== dance && !votes.some((v) => v.dance === d && v.locked));
+      if (nextUnsent) setDance(nextUnsent);
+    } catch (e) {
+      toast("error", `Gagal mengirim: ${(e as Error).message}`);
+      dirtyRef.current = true;
+    }
+  };
+
+  const submittedCount = dances.filter((d) => votes.some((v) => v.dance === d && v.locked)).length;
+
+  if (eventLoading) {
+    return <div className="grid min-h-screen place-items-center text-slate-400">Memuat sesi lomba...</div>;
+  }
+
+  const roundClosed = !activeRound || activeRound.status !== "open";
+
+  return (
+    <div className="flex min-h-screen flex-col bg-slate-100">
+      {/* Header */}
+      <header className="sticky top-0 z-30 bg-gradient-to-r from-slate-900 to-slate-800 text-white">
+        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 px-4 py-3">
+          <div>
+            <div className="text-sm font-extrabold">{event?.name ?? "Lomba"}</div>
+            <div className="text-xs text-slate-400">
+              {judgeName} · {activeCategory?.name ?? "—"}
+              {activeRound ? ` · Ronde ${activeRound.index} ${activeRound.type}` : ""}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button onClick={toggleFs} className={`rounded-lg px-2.5 py-1.5 text-xs font-bold ${fsActive ? "bg-emerald-600" : "bg-white/10"}`}>
+              {fsActive ? "Keluar Layar Penuh" : "Layar Penuh"}
+            </button>
+            <button onClick={toggleWake} className={`rounded-lg px-2.5 py-1.5 text-xs font-bold ${wakeActive ? "bg-emerald-600" : "bg-white/10"}`}>
+              {wakeActive ? "Layar Aktif" : "Jaga Layar"}
+            </button>
+            <SyncChip />
+            <button
+              onClick={async () => {
+                const ok = await modal.confirm({ title: "Keluar sesi juri?", confirmLabel: "Keluar" });
+                if (!ok) return;
+                await endSession(eventId);
+                if (isClient) localStorage.removeItem("dej.juri.pointer");
+                window.location.href = "/juri";
+              }}
+              className="rounded-lg border border-white/25 px-2.5 py-1.5 text-xs font-bold hover:bg-white/10"
+            >
+              Keluar
+            </button>
+          </div>
+        </div>
+        {/* Tab dansa */}
+        {dances.length > 1 && (
+          <div className="mx-auto flex max-w-3xl gap-1.5 overflow-x-auto px-3 pb-2">
+            {dances.map((d) => {
+              const submitted = votes.some((v) => v.dance === d && v.locked);
+              return (
+                <button
+                  key={d}
+                  onClick={() => setDance(d)}
+                  className={`flex items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-xs font-extrabold transition ${
+                    d === dance ? "bg-white text-brand-700 shadow" : submitted ? "bg-emerald-600/80 text-white" : "bg-white/10 text-slate-200"
+                  }`}
+                >
+                  {d}
+                  {submitted && <span>✓</span>}
+                </button>
+              );
+            })}
+            <span className="self-center px-2 text-[10px] font-bold text-slate-400">
+              selesai {submittedCount}/{dances.length}
+            </span>
+          </div>
+        )}
+      </header>
+
+      {/* Banner status */}
+      <div className="mx-auto w-full max-w-3xl space-y-2 px-3 pt-3">
+        {needConfirm && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-bold text-amber-800">
+            Menunggu konfirmasi operator. Pilihan dinonaktifkan sampai sesi dikonfirmasi.
+          </div>
+        )}
+        {restoredMsg && (
+          <div className="flex items-center justify-between rounded-xl border border-blue-300 bg-blue-50 px-4 py-3 text-sm font-bold text-blue-800">
+            <span>{restoredMsg}</span>
+            <button onClick={() => setRestoredMsg(null)} className="rounded-md bg-blue-100 px-2 py-1 text-xs">Tutup</button>
+          </div>
+        )}
+        {!activeRound || roundClosed ? (
+          <div className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-slate-600">
+            {activeRound ? `Ronde ${activeRound.index} ${activeRound.type} sedang ${activeRound.status}. Menunggu operator...` : "Menunggu operator menentukan ronde..."}
+          </div>
+        ) : locked ? (
+          <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-sm font-bold text-emerald-800">
+            Nilai dansa {dance} TERKIRIM & TERKUNCI. Hubungi operator untuk membuka kunci.
+          </div>
+        ) : null}
+      </div>
+
+      {/* Grid peserta */}
+      <main className="mx-auto w-full max-w-3xl flex-1 px-3 pb-40 pt-3">
+        <div className="grid grid-cols-3 gap-3 sm:grid-cols-4">
+          {sortedParts.map((p) => {
+            const picked = isFinal ? !!ranking[p.bib] : recall.has(p.bib);
+            return (
+              <button
+                key={p.id}
+                onClick={() => (isFinal ? tapRank(p.bib) : tapRecall(p.bib))}
+                disabled={locked || needConfirm || roundClosed}
+                className={`flex min-h-[96px] flex-col items-center justify-center rounded-2xl border-[2.5px] px-2 py-3 transition active:scale-95 disabled:opacity-50 ${
+                  picked ? "border-emerald-500 bg-emerald-50 text-emerald-800 shadow-md" : "border-slate-300 bg-white text-slate-700"
+                }`}
+              >
+                <span className="text-3xl font-extrabold tracking-tight">{p.bib}</span>
+                {isFinal && ranking[p.bib] ? (
+                  <span className="mt-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-xs font-extrabold text-white">Rank {ranking[p.bib]}</span>
+                ) : showNames ? (
+                  <span className="mt-1 max-w-full truncate text-xs font-semibold text-slate-500">{p.name}</span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+        {sortedParts.length === 0 && (
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
+            Belum ada peserta aktif pada kategori ini.
+          </div>
+        )}
+        {!isFinal && (
+          <p className="mt-3 text-center text-xs text-slate-500">
+            Ketuk peserta untuk me-recall. Batas pilihan: <b>{quota}</b> peserta (kuota ronde).
+          </p>
+        )}
+      </main>
+
+      {/* Dock bawah */}
+      <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur">
+        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 px-3 py-3">
+          <div className="text-sm font-extrabold text-slate-700">
+            {isFinal ? `${rankedCount}/${sortedParts.length} dinomori` : `${recall.size}/${quota || "?"} dipilih`}
+          </div>
+          <div className={`text-xs font-bold ${saveState === "error" ? "text-red-600" : saveState === "saving" ? "text-blue-600" : "text-emerald-600"}`}>
+            {saveState === "error" ? "Gagal menyimpan - dicoba ulang otomatis" : saveState === "saving" ? "Menyimpan..." : "Tersimpan"}
+          </div>
+          <div className="flex gap-2">
+            <button onClick={clearDance} disabled={locked || needConfirm || roundClosed} className="rounded-xl border border-slate-300 px-4 py-3 text-sm font-bold text-slate-700 disabled:opacity-40">
+              Kosongkan
+            </button>
+            <button
+              onClick={doSubmit}
+              disabled={locked || needConfirm || roundClosed || !canSubmit}
+              className="rounded-xl bg-brand-600 px-6 py-3 text-sm font-extrabold text-white shadow-lg hover:bg-brand-700 disabled:opacity-40"
+            >
+              {locked ? "Terkirim ✓" : "Kirim"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

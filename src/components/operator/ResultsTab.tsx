@@ -1,0 +1,409 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { collection, getDocs, limit, query } from "firebase/firestore";
+import { getDb, isClient } from "@/lib/firebase";
+import { useLiveQuery } from "@/lib/useLiveQuery";
+import { useEventData } from "@/lib/eventContext";
+import { computeRecallResults, computeRule10, computeRule11, pointsForPlace } from "@/lib/scoring";
+import { unlockVote, resetJudgeVotes, editJudgeVote, publishResults, unpublishResults, setActiveRound } from "@/lib/operatorActions";
+import { buildCsv, downloadText, copyToClipboard } from "@/lib/csv";
+import { useModal } from "@/components/Modal";
+import { useToast } from "@/components/Toast";
+import type { EventDoc, PublishedDoc, RoundDoc, VoteDoc, CategoryDoc, WithId } from "@/lib/types";
+
+export default function ResultsTab({ actor }: { actor: string }) {
+  const { eventId, event, categories, rounds, judges, participants, activeCategory, activeRound } = useEventData();
+  const modal = useModal();
+  const toast = useToast();
+
+  const [selCat, setSelCat] = useState("");
+  const [selRound, setSelRound] = useState("");
+
+  useEffect(() => {
+    if (!selCat && activeCategory) setSelCat(activeCategory.id);
+  }, [activeCategory, selCat]);
+  useEffect(() => {
+    if (!selRound && activeRound) setSelRound(activeRound.id);
+  }, [activeRound, selRound]);
+
+  const cat = categories.find((c) => c.id === selCat) ?? null;
+  const round = rounds.find((r) => r.id === selRound) ?? null;
+  const dances = cat?.dances ?? [];
+
+  // Listener khusus untuk ronde yang dipilih (bukan hanya ronde aktif)
+  const votesQ = useMemo(
+    () =>
+      eventId && selCat && selRound && isClient
+        ? collection(getDb(), "events", eventId, "categories", selCat, "rounds", selRound, "votes")
+        : null,
+    [eventId, selCat, selRound]
+  );
+  const votesLQ = useLiveQuery<VoteDoc>(votesQ);
+  const votes = votesLQ.data;
+
+  const participantName = (bib: string) => participants.find((p) => p.bib === bib)?.name ?? bib;
+
+  // ---------------- hasil ----------------
+  const recallRows = useMemo(() => {
+    if (!round || round.type === "Final") return [];
+    const activeBibs = participants.filter((p) => p.status === "active").map((p) => p.bib);
+    const cells = votes.map((v) => ({ judgeId: v.judgeId, dance: v.dance, recall: v.recall ?? [] }));
+    return computeRecallResults(cells, activeBibs);
+  }, [round, votes, participants]);
+
+  const finalRows = useMemo(() => {
+    if (!round || round.type !== "Final") return [];
+    const activeBibs = participants.filter((p) => p.status === "active").map((p) => p.bib);
+    const cells = votes.map((v) => ({ judgeId: v.judgeId, dance: v.dance, ranking: v.ranking ?? {} }));
+    if (dances.length === 1) {
+      const ranksByBib: Record<string, number[]> = {};
+      for (const b of activeBibs) ranksByBib[b] = [];
+      for (const v of votes) {
+        for (const b of activeBibs) {
+          const p = v.ranking?.[b];
+          if (typeof p === "number") ranksByBib[b].push(p);
+        }
+      }
+      return computeRule10(ranksByBib, Object.values(ranksByBib)[0]?.length ?? 0);
+    }
+    return computeRule11(cells, activeBibs);
+  }, [round, votes, participants, dances.length]);
+
+  const judgeName = (id: string) => judges.find((j) => j.id === id)?.name ?? id;
+
+  // ---------------- aksi ----------------
+  const doUnlock = async (v: WithId<VoteDoc>) => {
+    const ok = await modal.confirm({
+      title: "Buka kunci kiriman?",
+      message: `Juri ${judgeName(v.judgeId)} dansa ${v.dance} bisa mengubah nilainya lagi.`,
+      confirmLabel: "Buka",
+    });
+    if (!ok) return;
+    await unlockVote(actor, eventId, selCat, selRound, v.id, v.judgeId, v.dance);
+    toast("success", "Kiriman dibuka");
+  };
+
+  const doEditVote = async (v: WithId<VoteDoc>) => {
+    if (v.locked) {
+      const ok = await modal.confirm({ title: "Kiriman terkunci", message: "Buka kunci otomatis sebelum edit?", confirmLabel: "Buka & Edit" });
+      if (!ok) return;
+      await unlockVote(actor, eventId, selCat, selRound, v.id, v.judgeId, v.dance);
+    }
+    let patch: { recall?: string[]; ranking?: Record<string, number> } = {};
+    if (round?.type === "Final") {
+      const input = await modal.prompt({
+        title: `Edit Skor — ${judgeName(v.judgeId)} dansa ${v.dance}`,
+        message: "Satu baris per peserta, format: bib=rank. Contoh:\n101=1\n102=2",
+        initial: Object.entries(v.ranking ?? {}).map(([b, r]) => `${b}=${r}`).join("\n"),
+        multiline: true,
+      });
+      if (!input) return;
+      const ranking: Record<string, number> = {};
+      for (const line of input.split(/\r?\n/)) {
+        const m = line.trim().match(/^([^=]+)=(\d+)$/);
+        if (m) ranking[m[1].trim()] = parseInt(m[2], 10);
+      }
+      patch = { ranking };
+    } else {
+      const input = await modal.prompt({
+        title: `Edit Recall — ${judgeName(v.judgeId)} dansa ${v.dance}`,
+        message: "Nomor dada yang di-recall, pisah koma.",
+        initial: (v.recall ?? []).join(","),
+      });
+      if (input === null) return;
+      patch = { recall: input.split(",").map((s) => s.trim()).filter(Boolean) };
+    }
+    const reason = await modal.prompt({ title: "Alasan Edit", message: "Alasan WAJIB diisi dan tercatat di audit log." });
+    if (!reason?.trim()) return toast("warn", "Edit dibatalkan: alasan kosong");
+    try {
+      await editJudgeVote(actor, eventId, selCat, selRound, v.id, v.judgeId, v.dance, patch, reason);
+      toast("success", "Skor diedit (tercatat di audit)");
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const doResetJudge = async (judgeId: string) => {
+    const ok = await modal.confirm({
+      title: `Reset suara ${judgeName(judgeId)}?`,
+      message: "Semua draft & kiriman juri ini pada ronde ini dihapus. Juri memilih ulang dari nol.",
+      danger: true,
+      confirmLabel: "Reset",
+    });
+    if (!ok) return;
+    try {
+      await resetJudgeVotes(actor, eventId, selCat, selRound, judgeId, judgeName(judgeId), dances);
+      toast("success", "Suara juri direset");
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const buildResultRowsForCsv = () => {
+    const header = ["Peringkat", "No. Dada", "Nama", round?.type === "Final" ? "Total/Rule" : "Tanda Recall", "Seri"];
+    const rows: (string | number)[][] = [header];
+    if (round?.type === "Final") {
+      for (const r of finalRows) for (const b of r.bibs) rows.push([r.place, b, participantName(b), "", r.tied ? "SERI" : ""]);
+    } else {
+      for (const r of recallRows) rows.push(["", r.bib, participantName(r.bib), r.marks, ""]);
+    }
+    return rows;
+  };
+
+  const doExportCsv = () => {
+    downloadText(`hasil_${cat?.name ?? "kategori"}_${round?.type ?? "ronde"}.csv`.replace(/\s+/g, "_"), buildCsv(buildResultRowsForCsv()));
+    toast("success", "CSV diunduh");
+  };
+
+  const doPublish = async () => {
+    if (!cat || !round) return;
+    const rows =
+      round.type === "Final"
+        ? finalRows.flatMap((r) =>
+            r.bibs.map((b) => ({
+              place: r.place as number | null,
+              bib: b,
+              name: participantName(b),
+              value: 0,
+              points: pointsForPlace(r.place, event?.pointsTable),
+              tied: r.tied,
+            }))
+          )
+        : recallRows.map((r, i) => ({
+            place: (i + 1) as number | null,
+            bib: r.bib,
+            name: participantName(r.bib),
+            value: r.marks,
+            points: 0,
+            tied: false,
+          }));
+    try {
+      await publishResults(actor, eventId, {
+        eventName: (event as WithId<EventDoc>)?.name ?? "",
+        categoryId: cat.id,
+        categoryName: cat.name,
+        groupKey: cat.groupKey,
+        roundId: round.id,
+        roundType: round.type,
+        rows,
+      });
+      toast("success", "Dipublikasikan ke layar publik");
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const liveLink = typeof window !== "undefined" ? `${window.location.origin}/live/${eventId}` : "";
+
+  return (
+    <div className="space-y-4">
+      {/* Selector */}
+      <section className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-4 shadow-card">
+        <select value={selCat} onChange={(e) => { setSelCat(e.target.value); setSelRound(""); }} className="rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold outline-none">
+          {categories.map((c) => (
+            <option key={c.id} value={c.id}>#{c.order} {c.name}</option>
+          ))}
+        </select>
+        <select value={selRound} onChange={(e) => setSelRound(e.target.value)} className="rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold outline-none">
+          <option value="">(pilih ronde)</option>
+          {rounds.map((r) => (
+            <option key={r.id} value={r.id}>Ronde {r.index} — {r.type} ({r.status})</option>
+          ))}
+        </select>
+        <div className="ml-auto flex flex-wrap gap-2 no-print">
+          <button onClick={doExportCsv} disabled={!round} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50 disabled:opacity-40">Export CSV</button>
+          <button onClick={() => window.print()} disabled={!round} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50 disabled:opacity-40">Cetak / PDF</button>
+          <button onClick={doPublish} disabled={!round || votesLQ.loading} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40">Publikasi</button>
+          <button
+            onClick={() => copyToClipboard(liveLink).then((ok) => toast(ok ? "success" : "warn", ok ? "Tautan layar publik disalin" : "Tidak bisa menyalin otomatis"))}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50"
+          >
+            Salin Tautan /live
+          </button>
+        </div>
+      </section>
+
+      {/* Tabel hasil */}
+      {round && (
+        <section className="print-block overflow-x-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-card">
+          <h2 className="text-base font-extrabold text-slate-900">
+            Hasil — {cat?.name} · Ronde {round.index} {round.type}
+          </h2>
+          {round.type === "Final" ? (
+            <table className="mt-3 w-full text-sm">
+              <thead>
+                <tr className="border-b-2 border-slate-200 bg-slate-50 text-left text-xs font-extrabold uppercase text-slate-500">
+                  <th className="px-3 py-2">Tempat</th>
+                  <th className="px-3 py-2">No. Dada</th>
+                  <th className="px-3 py-2">Nama</th>
+                  <th className="px-3 py-2">Poin</th>
+                </tr>
+              </thead>
+              <tbody>
+                {finalRows.map((r) =>
+                  r.bibs.map((b, i) => (
+                    <tr key={b} className={r.tied ? "bg-amber-50" : "bg-emerald-50/50"}>
+                      <td className="px-3 py-2 font-extrabold">{r.tied ? `${r.place} (seri)` : i === 0 ? r.place : ""}</td>
+                      <td className="px-3 py-2 font-mono font-extrabold text-brand-700">{b}</td>
+                      <td className="px-3 py-2 font-semibold">{participantName(b)}</td>
+                      <td className="px-3 py-2">{pointsForPlace(r.place, event?.pointsTable)}</td>
+                    </tr>
+                  ))
+                )}
+                {finalRows.length === 0 && (
+                  <tr><td colSpan={4} className="px-3 py-6 text-center text-slate-500">Belum ada nilai lengkap.</td></tr>
+                )}
+              </tbody>
+            </table>
+          ) : (
+            <table className="mt-3 w-full text-sm">
+              <thead>
+                <tr className="border-b-2 border-slate-200 bg-slate-50 text-left text-xs font-extrabold uppercase text-slate-500">
+                  <th className="px-3 py-2">Posisi</th>
+                  <th className="px-3 py-2">No. Dada</th>
+                  <th className="px-3 py-2">Nama</th>
+                  <th className="px-3 py-2">Tanda Recall</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recallRows.map((r, i) => (
+                  <tr key={r.bib} className={r.marks >= (recallRows[round.quota - 1]?.marks ?? 0) ? "bg-emerald-50" : ""}>
+                    <td className="px-3 py-2 font-extrabold">{i + 1}</td>
+                    <td className="px-3 py-2 font-mono font-extrabold text-brand-700">{r.bib}</td>
+                    <td className="px-3 py-2 font-semibold">{participantName(r.bib)}</td>
+                    <td className="px-3 py-2 font-extrabold">{r.marks}</td>
+                  </tr>
+                ))}
+                {recallRows.length === 0 && (
+                  <tr><td colSpan={4} className="px-3 py-6 text-center text-slate-500">Belum ada suara.</td></tr>
+                )}
+              </tbody>
+            </table>
+          )}
+        </section>
+      )}
+
+      {/* Kiriman juri */}
+      {round && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-card">
+          <h2 className="text-base font-extrabold text-slate-900">Kiriman Juri</h2>
+          <div className="mt-2 space-y-2">
+            {votes.map((v) => (
+              <div key={v.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-2.5">
+                <div className="text-sm">
+                  <b>{judgeName(v.judgeId)}</b> · dansa <b>{v.dance}</b> ·{" "}
+                  {v.locked ? (
+                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-extrabold text-emerald-700">TERKUNCI</span>
+                  ) : (
+                    <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-extrabold text-amber-700">TERBUKA</span>
+                  )}
+                </div>
+                <div className="flex gap-1.5">
+                  <button onClick={() => doUnlock(v)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Buka Kunci</button>
+                  <button onClick={() => doEditVote(v)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Edit Skor</button>
+                  <button onClick={() => doResetJudge(v.judgeId)} className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100">Reset Juri</button>
+                </div>
+              </div>
+            ))}
+            {votes.length === 0 && <p className="py-4 text-center text-sm text-slate-500">Belum ada kiriman.</p>}
+          </div>
+        </section>
+      )}
+
+      <MergedResults actor={actor} />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Hasil gabungan kategori kembar nama (dari data yang dipublikasikan)
+// ---------------------------------------------------------------------------
+
+function MergedResults({ actor }: { actor: string }) {
+  const { eventId, event } = useEventData();
+  const toast = useToast();
+  const pubQ = useMemo(() => (eventId && isClient ? collection(getDb(), "events", eventId, "published") : null), [eventId]);
+  const pubLQ = useLiveQuery<PublishedDoc>(pubQ);
+  const published = pubLQ.data;
+
+  const groups = useMemo(() => {
+    const byKey = new Map<string, WithId<PublishedDoc>[]>();
+    for (const p of published) {
+      const key = p.groupKey ?? p.categoryName;
+      byKey.set(key, [...(byKey.get(key) ?? []), p]);
+    }
+    return [...byKey.entries()].filter(([, docs]) => docs.length > 1);
+  }, [published]);
+
+  const mergedRows = (docs: WithId<PublishedDoc>[]) => {
+    const points: Record<string, { name: string; points: number; places: (number | null)[] }> = {};
+    for (const d of docs) {
+      for (const row of d.rows) {
+        const cur = points[row.bib] ?? { name: row.name, points: 0, places: [] };
+        cur.points += row.points ?? 0;
+        cur.places.push(row.place);
+        points[row.bib] = cur;
+      }
+    }
+    return Object.entries(points)
+      .map(([bib, v]) => ({ bib, ...v }))
+      .sort((a, b) => b.points - a.points || a.bib.localeCompare(b.bib));
+  };
+
+  return (
+    <section className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-card">
+      <h2 className="text-base font-extrabold text-slate-900">Hasil Gabungan (Kategori Kembar Nama)</h2>
+      <p className="mt-1 text-xs text-slate-500">
+        Poin final dijumlahkan per nomor dada lintas kategori dengan nama sama. Export dan layar publik memakai versi gabungan ini.
+      </p>
+      <div className="mt-3 space-y-4">
+        {groups.map(([key, docs]) => {
+          const rows = mergedRows(docs);
+          return (
+            <div key={key} className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3">
+              <div className="text-sm font-extrabold text-slate-800">{docs[0].categoryName} <span className="text-xs font-bold text-emerald-700">({docs.length} kategori digabung)</span></div>
+              <table className="mt-2 w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-left text-xs font-extrabold uppercase text-slate-500">
+                    <th className="py-1.5">No. Dada</th>
+                    <th className="py-1.5">Nama</th>
+                    <th className="py-1.5">Poin Gabungan</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((r, i) => (
+                    <tr key={r.bib} className="border-b border-slate-100">
+                      <td className="py-1.5 font-mono font-extrabold text-brand-700">{r.bib}</td>
+                      <td className="py-1.5 font-semibold">{r.name}</td>
+                      <td className="py-1.5 font-extrabold">{r.points} <span className="text-xs font-normal text-slate-400">(posisi {i + 1})</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        })}
+        {groups.length === 0 && (
+          <p className="py-3 text-center text-sm text-slate-500">Belum ada kategori kembar nama yang dipublikasikan.</p>
+        )}
+      </div>
+      <div className="mt-3 flex gap-2 no-print">
+        <button
+          onClick={() => {
+            const header = ["No. Dada", "Nama", "Poin Gabungan"];
+            const all: (string | number)[][] = [header];
+            for (const [, docs] of groups) {
+              for (const r of mergedRows(docs)) all.push([r.bib, r.name, r.points]);
+            }
+            downloadText("hasil_gabungan.csv", buildCsv(all));
+            toast("success", "CSV gabungan diunduh");
+          }}
+          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50"
+        >
+          Export CSV Gabungan
+        </button>
+      </div>
+    </section>
+  );
+}

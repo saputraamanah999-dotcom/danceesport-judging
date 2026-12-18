@@ -1,0 +1,343 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import { useEventData } from "@/lib/eventContext";
+import { createRound, updateRound, setRoundStatus, deleteRound, performElimination, rollbackElimination, setActiveRound } from "@/lib/operatorActions";
+import { evaluateElimination, type TieResolution } from "@/lib/elimination";
+import { suggestQuota } from "@/lib/scoring";
+import { ROUND_TYPES } from "@/lib/types";
+import { useModal } from "@/components/Modal";
+import { useToast } from "@/components/Toast";
+import type { RoundDoc, RoundType, WithId } from "@/lib/types";
+
+export default function RoundsTab({ actor }: { actor: string }) {
+  const { eventId, categories, participants, judges, votes, rounds, event, activeCategory, activeRound } = useEventData();
+  const modal = useModal();
+  const toast = useToast();
+
+  const [newType, setNewType] = useState<RoundType>("Penyisihan");
+  const [newQuota, setNewQuota] = useState<number>(0);
+  const activeCount = participants.filter((p) => p.status === "active").length;
+
+  const doCreateRound = async () => {
+    if (!activeCategory) return toast("warn", "Aktifkan kategori dulu di tab Kategori");
+    try {
+      const q = newQuota > 0 ? newQuota : suggestQuota(newType, activeCount);
+      await createRound(actor, eventId, activeCategory.id, newType, q, activeCount);
+      setNewQuota(0);
+      toast("success", `Ronde ${newType} dibuat (kuota ${q})`);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const doOpen = async (r: WithId<RoundDoc>) => {
+    const ok = await modal.confirm({
+      title: `Buka ronde ${r.index} (${r.type})?`,
+      message: "Tablet juri langsung ikut pindah dan bisa mulai memilih. Kuota pilihan juri = kuota ronde.",
+      confirmLabel: "Buka Ronde",
+    });
+    if (!ok) return;
+    await setRoundStatus(actor, eventId, activeCategory!.id, r.id, "open", `${r.index} ${r.type}`);
+    toast("success", "Ronde dibuka — semua tablet ikut pindah otomatis");
+  };
+
+  const doClose = async (r: WithId<RoundDoc>) => {
+    const ok = await modal.confirm({ title: `Tutup ronde ${r.index}?`, message: "Juri tidak bisa menulis lagi. Lanjutkan dengan eliminasi setelah ini.", confirmLabel: "Tutup" });
+    if (!ok) return;
+    await setRoundStatus(actor, eventId, activeCategory!.id, r.id, "closed", `${r.index} ${r.type}`);
+    toast("success", "Ronde ditutup");
+  };
+
+  const doQuota = async (r: WithId<RoundDoc>) => {
+    const v = await modal.prompt({ title: `Kuota ronde ${r.index}`, message: "Jumlah peserta yang lolos ke ronde berikutnya.", initial: String(r.quota) });
+    if (!v) return;
+    const n = parseInt(v, 10);
+    if (!Number.isFinite(n) || n < 1) return toast("error", "Kuota tidak valid");
+    await updateRound(actor, eventId, activeCategory!.id, r.id, { quota: n });
+    toast("success", `Kuota diganti: ${n}`);
+  };
+
+  const doDeleteRound = async (r: WithId<RoundDoc>) => {
+    const ok = await modal.confirm({ title: `Hapus ronde ${r.index}?`, message: "Ditolak bila ronde sudah berisi suara/draft.", danger: true, confirmLabel: "Hapus" });
+    if (!ok) return;
+    try {
+      await deleteRound(actor, eventId, activeCategory!.id, r.id, `${r.index} ${r.type}`);
+      toast("success", "Ronde dihapus");
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Kontrol kategori aktif */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
+        <h2 className="text-base font-extrabold text-slate-900">Kategori Aktif</h2>
+        <div className="mt-2 flex flex-wrap gap-2">
+          {categories.map((c) => (
+            <button
+              key={c.id}
+              onClick={() => setActiveRound(actor, eventId, c.id, null).then(() => toast("success", `${c.name} diaktifkan`))}
+              className={`rounded-xl px-3.5 py-2 text-xs font-extrabold transition ${
+                c.id === event?.activeCategoryId
+                  ? "bg-brand-600 text-white shadow"
+                  : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              {c.name}
+            </button>
+          ))}
+          {categories.length === 0 && <p className="text-sm text-slate-500">Belum ada kategori — buat di tab Kategori.</p>}
+        </div>
+        {activeCategory && (
+          <p className="mt-2 text-xs text-slate-500">Dansa: {activeCategory.dances.join(", ")} · Peserta aktif: {activeCount}</p>
+        )}
+      </section>
+
+      {/* Buat ronde */}
+      {activeCategory && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
+          <h2 className="text-base font-extrabold text-slate-900">Buat Ronde Baru</h2>
+          <div className="mt-2 flex flex-wrap items-end gap-2">
+            <div>
+              <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Jenis ronde</label>
+              <select
+                value={newType}
+                onChange={(e) => setNewType(e.target.value as RoundType)}
+                className="rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold outline-none focus:border-brand-600"
+              >
+                {ROUND_TYPES.map((t) => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </select>
+            </div>
+            <div className="w-32">
+              <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Kuota</label>
+              <input
+                value={newQuota || ""}
+                onChange={(e) => setNewQuota(parseInt(e.target.value.replace(/\D/g, "") || "0", 10))}
+                placeholder={String(suggestQuota(newType, activeCount))}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold outline-none focus:border-brand-600"
+              />
+            </div>
+            <button onClick={doCreateRound} className="rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-extrabold text-white hover:bg-brand-700">
+              Buat Ronde
+            </button>
+            <p className="text-xs text-slate-500">
+              Kuota kosong = otomatis ({suggestQuota(newType, activeCount)} dari {activeCount} peserta). Final otomatis 6 besar.
+            </p>
+          </div>
+        </section>
+      )}
+
+      {/* Daftar ronde */}
+      <section className="space-y-3">
+        {rounds.map((r) => {
+          const isActive = r.id === activeRound?.id;
+          const isClosed = r.status === "closed" && isActive;
+          return (
+            <div key={r.id} className={`rounded-2xl border bg-white p-4 shadow-card ${isActive ? "border-brand-300 ring-2 ring-brand-100" : "border-slate-200"}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="grid h-8 w-8 place-items-center rounded-lg bg-slate-100 text-sm font-extrabold text-slate-600">{r.index}</span>
+                  <div>
+                    <div className="text-sm font-extrabold text-slate-900">{r.type} {isActive && <span className="ml-1 rounded-full bg-brand-100 px-2 py-0.5 text-[10px] font-extrabold text-brand-700">AKTIF</span>}</div>
+                    <div className="text-xs text-slate-500">Kuota {r.quota} · Status: <b>{r.status}</b> · Versi {r.version}</div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {r.status === "pending" && (
+                    <button onClick={() => doOpen(r)} className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-700">Buka</button>
+                  )}
+                  {r.status === "open" && (
+                    <button onClick={() => doClose(r)} className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-600">Tutup</button>
+                  )}
+                  {r.status === "closed" && (
+                    <button onClick={() => doOpen(r)} className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100">Buka Ulang</button>
+                  )}
+                  <button onClick={() => doQuota(r)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Kuota</button>
+                  {!isActive && r.status !== "finalized" && (
+                    <button onClick={() => setActiveRound(actor, eventId, activeCategory!.id, r.id).then(() => toast("success", "Ronde diaktifkan"))} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Aktifkan</button>
+                  )}
+                  <button onClick={() => doDeleteRound(r)} className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100">Hapus</button>
+                </div>
+              </div>
+              {r.status === "finalized" && (
+                <div className="mt-2 rounded-lg bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800">
+                  Finalisasi: {r.advancedBibs.length} lolos ({r.advancedBibs.join(", ") || "-"}), {r.eliminatedBibs.length} gugur ({r.eliminatedBibs.join(", ") || "-"})
+                </div>
+              )}
+              {isClosed && <EliminationPanel actor={actor} round={r} />}
+            </div>
+          );
+        })}
+        {rounds.length === 0 && activeCategory && (
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
+            Belum ada ronde pada kategori ini. Buat ronde Penyisihan di atas.
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Panel eliminasi (gerbang tiga lapis: checklist UI -> transaksi -> rules)
+// ---------------------------------------------------------------------------
+
+function EliminationPanel({ actor, round }: { actor: string; round: WithId<RoundDoc> }) {
+  const { eventId, activeCategory, participants, judges, votes } = useEventData();
+  const modal = useModal();
+  const toast = useToast();
+  const [resolution, setResolution] = useState<TieResolution>("all");
+  const [manual, setManual] = useState<Set<string>>(new Set());
+  const [checked, setChecked] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const dances = activeCategory?.dances ?? [];
+  const ev = useMemo(
+    () =>
+      evaluateElimination({
+        round: { id: round.id, type: round.type, status: round.status, quota: round.quota },
+        dances,
+        judges: judges.map((j) => ({ id: j.id, name: j.name, active: j.active })),
+        participants: participants.map((p) => ({ bib: p.bib, name: p.name, status: p.status })),
+        votes,
+        resolution,
+        manualAdvancing: [...manual],
+      }),
+    [round, dances, judges, participants, votes, resolution, manual]
+  );
+
+  const participantName = (bib: string) => participants.find((p) => p.bib === bib)?.name ?? bib;
+
+  const doExecute = async () => {
+    const ok = await modal.confirm({
+      title: "Eksekusi eliminasi?",
+      message: `Lolos: ${ev.advancingPreview?.length ?? 0} peserta.\nGugur: ${ev.eliminatingPreview?.length ?? 0} peserta (status diganti, TIDAK dihapus).\n\nLanjutkan?`,
+      confirmLabel: "Eksekusi",
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const res = await performElimination(actor, eventId, activeCategory!.id, {
+        dances,
+        judges: judges.map((j) => ({ id: j.id, name: j.name, active: j.active })),
+        participants: participants.map((p) => ({ bib: p.bib, name: p.name, status: p.status })),
+        votes,
+        round: { id: round.id, type: round.type, status: round.status, quota: round.quota, index: round.index },
+      }, resolution, [...manual]);
+      toast("success", `Eliminasi selesai: ${res.advanced.length} lolos, ${res.eliminated.length} gugur${res.nextRoundId ? " — ronde berikutnya dibuat" : ""}`);
+      setChecked(false);
+      setManual(new Set());
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+    setBusy(false);
+  };
+
+  const doRollback = async () => {
+    const ok = await modal.confirm({
+      title: "Rollback eliminasi?",
+      message: "Peserta yang gugur dikembalikan aktif, ronde kembali 'closed'. Ditolak bila ronde berikutnya sudah berisi suara.",
+      danger: true,
+      confirmLabel: "Rollback",
+    });
+    if (!ok) return;
+    try {
+      await rollbackElimination(actor, eventId, activeCategory!.id, round.id, `${round.index} ${round.type}`);
+      toast("success", "Rollback berhasil");
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  return (
+    <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+      <h3 className="text-sm font-extrabold text-slate-800">Gerbang Eliminasi {ev.isFinal && "(Final — tanpa ronde berikutnya)"}</h3>
+      <ul className="mt-2 space-y-1.5">
+        {ev.checks.map((c) => (
+          <li key={c.id} className="flex items-start gap-2 text-sm">
+            <span className={`mt-0.5 grid h-4 w-4 flex-none place-items-center rounded-full text-[10px] font-black text-white ${c.ok ? "bg-emerald-500" : "bg-red-500"}`}>
+              {c.ok ? "✓" : "!"}
+            </span>
+            <div>
+              <span className={c.ok ? "text-slate-700" : "font-bold text-red-700"}>{c.label}</span>
+              {c.detail && <span className="ml-1 text-xs text-slate-500">— {c.detail}</span>}
+            </div>
+          </li>
+        ))}
+      </ul>
+
+      {!ev.isFinal && ev.tieBibs.length > 0 && (
+        <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3">
+          <div className="text-sm font-extrabold text-amber-800">
+            Seri di garis kuota (tanda {ev.cutoff}): {ev.tieBibs.map(participantName).join(", ")}
+          </div>
+          <div className="mt-2 flex flex-wrap gap-2 text-xs font-bold">
+            <label className="flex items-center gap-1.5">
+              <input type="radio" checked={resolution === "all"} onChange={() => setResolution("all")} /> Loloskan semua yang seri
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="radio" checked={resolution === "eliminate"} onChange={() => setResolution("eliminate")} /> Gugurkan semua yang seri
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="radio" checked={resolution === "manual"} onChange={() => setResolution("manual")} /> Pilih manual
+            </label>
+          </div>
+          {resolution === "manual" && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              {ev.tieBibs.map((b) => (
+                <label key={b} className="flex items-center gap-1.5 rounded-md bg-white px-2 py-1 text-xs font-bold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={manual.has(b)}
+                    onChange={() => setManual((s) => { const n = new Set(s); if (n.has(b)) n.delete(b); else n.add(b); return n; })}
+                  />
+                  {b} — {participantName(b)}
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {!ev.isFinal && ev.tieBibs.length === 0 && ev.rows.length > 0 && (
+        <div className="mt-3 grid gap-2 md:grid-cols-2">
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3">
+            <div className="text-xs font-extrabold uppercase text-emerald-700">Preview Lolos ({ev.advancingPreview?.length ?? 0})</div>
+            <div className="mt-1 text-xs font-semibold text-emerald-900">{(ev.advancingPreview ?? []).map((b) => `${b} ${participantName(b)}`).join(", ") || "-"}</div>
+          </div>
+          <div className="rounded-lg border border-red-200 bg-red-50 p-3">
+            <div className="text-xs font-extrabold uppercase text-red-700">Preview Gugur ({ev.eliminatingPreview?.length ?? 0})</div>
+            <div className="mt-1 text-xs font-semibold text-red-900">{(ev.eliminatingPreview ?? []).map((b) => `${b} ${participantName(b)}`).join(", ") || "-"}</div>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        {round.status === "closed" ? (
+          <>
+            <label className="flex items-center gap-2 text-sm font-bold text-slate-700">
+              <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
+              Saya sudah memeriksa hasilnya
+            </label>
+            <button
+              onClick={doExecute}
+              disabled={!ev.canProceed || !checked || busy}
+              className="rounded-xl bg-red-600 px-5 py-2.5 text-sm font-extrabold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {busy ? "Mengeksekusi..." : ev.isFinal ? "Finalisasi" : "Eksekusi Eliminasi"}
+            </button>
+          </>
+        ) : (
+          <button onClick={doRollback} className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm font-extrabold text-amber-800 hover:bg-amber-100">
+            Rollback Eliminasi
+          </button>
+        )}
+        <span className="text-xs text-slate-500">Validasi diulang di dalam transaksi Firestore; rules menolak bila ronde belum closed.</span>
+      </div>
+    </div>
+  );
+}

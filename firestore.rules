@@ -1,0 +1,158 @@
+rules_version = '2';
+
+// Dancesport E-Judging - Firestore Rules (paket Spark, tanpa Cloud Functions)
+// - Operator  : full akses hanya jika uid terdaftar & aktif di collection /admins
+// - Juri      : Firebase Anonymous Auth + sesi di events/{eid}/judgeSessions/{uid}
+//               (PIN diverifikasi server-side oleh rules terhadap private/judgePins)
+// - Publik    : hanya boleh membaca events/{eid}/published (hasil yang dipublikasikan)
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true;
+    }
+
+    function hasJudgeSession(eid) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/events/$(eid)/judgeSessions/$(request.auth.uid));
+    }
+
+    function myJudgeId(eid) {
+      return get(/databases/$(database)/documents/events/$(eid)/judgeSessions/$(request.auth.uid)).data.judgeId;
+    }
+
+    function roundStatus(eid, cid, rid) {
+      return get(/databases/$(database)/documents/events/$(eid)/categories/$(cid)/rounds/$(rid)).data.status;
+    }
+
+    // ---------------- admins ----------------
+    match /admins/{uid} {
+      allow get, list: if isAdmin() || request.auth.uid == uid;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------------- events ----------------
+    match /events/{eid} {
+      // Juri & operator boleh membaca daftar event (login juri mencari event berdasarkan kode).
+      // Pengunjung publik TIDAK bisa membaca event - hanya /published di bawah.
+      allow get, list: if signedIn();
+      allow create, update, delete: if isAdmin();
+
+      match /counters/{cid} {
+        allow read, write: if isAdmin();
+      }
+
+      match /judges/{jid} {
+        allow get, list: if signedIn();
+        allow create, delete: if isAdmin();
+        // Juri hanya boleh memperbarui heartbeat dirinya sendiri (lastSeen & online saja)
+        allow update: if isAdmin()
+          || (hasJudgeSession(eid)
+              && myJudgeId(eid) == jid
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen', 'online']));
+      }
+
+      // Dokumen privat (PIN juri) - hanya operator
+      match /private/{docId} {
+        allow read, write: if isAdmin();
+      }
+
+      // ---------------- sesi juri ----------------
+      match /judgeSessions/{uid} {
+        allow get: if isAdmin() || (signedIn() && request.auth.uid == uid);
+        allow list: if isAdmin();
+        // Login juri: PIN divalidasi rules terhadap private/judgePins (server-side)
+        allow create: if signedIn()
+          && request.resource.data.keys().hasAll(['judgeId', 'pin'])
+          && request.resource.data.judgeId is string
+          && request.resource.data.pin is string
+          && exists(/databases/$(database)/documents/events/$(eid)/judges/$(request.resource.data.judgeId))
+          && get(/databases/$(database)/documents/events/$(eid)/judges/$(request.resource.data.judgeId)).data.active == true
+          && get(/databases/$(database)/documents/events/$(eid)/private/judgePins).data[request.resource.data.judgeId] == request.resource.data.pin;
+        // Heartbeat hanya menyentuh lastSeen & online (juri / operator)
+        allow update: if (isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen', 'online']))
+          || (signedIn()
+              && request.auth.uid == uid
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen', 'online']));
+        // Operator bisa mencabut sesi; juri bisa mengakhiri sesinya sendiri
+        allow delete: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      }
+
+      // ---------------- kategori ----------------
+      match /categories/{cid} {
+        allow get, list: if signedIn();
+        allow create, update, delete: if isAdmin();
+
+        match /participants/{bib} {
+          allow get, list: if signedIn();
+          allow create, delete: if isAdmin();
+          // Anti-kecelakaan: status boleh berubah menjadi 'eliminated' hanya jika
+          // ronde yang dirujuk sudah 'closed' (rollback ke 'active' selalu diizinkan).
+          allow update: if isAdmin() && (
+            request.resource.data.status == resource.data.status
+            || request.resource.data.status == 'active'
+            || ('eliminatedInRoundId' in request.resource.data
+                && request.resource.data.eliminatedInRoundId is string
+                && roundStatus(eid, cid, request.resource.data.eliminatedInRoundId) == 'closed')
+          );
+        }
+
+        match /rounds/{rid} {
+          allow get, list: if signedIn();
+          allow create, update, delete: if isAdmin();
+
+          // ---------------- draft juri (autosave) ----------------
+          match /drafts/{docId} {
+            allow get, list: if isAdmin()
+              || (hasJudgeSession(eid) && resource.data.judgeId == myJudgeId(eid));
+            allow create: if hasJudgeSession(eid)
+              && request.resource.data.judgeId == myJudgeId(eid)
+              && roundStatus(eid, cid, rid) == 'open';
+            allow update: if isAdmin()
+              || (hasJudgeSession(eid)
+                  && request.resource.data.judgeId == myJudgeId(eid)
+                  && roundStatus(eid, cid, rid) == 'open');
+            allow delete: if isAdmin()
+              || (hasJudgeSession(eid) && resource.data.judgeId == myJudgeId(eid) && roundStatus(eid, cid, rid) == 'open');
+          }
+
+          // ---------------- suara terkirim (votes) ----------------
+          match /votes/{docId} {
+            allow get, list: if isAdmin()
+              || (hasJudgeSession(eid) && resource.data.judgeId == myJudgeId(eid));
+            // Kiriman juri selalu locked:true, hanya saat ronde 'open'
+            allow create: if hasJudgeSession(eid)
+              && request.resource.data.judgeId == myJudgeId(eid)
+              && request.resource.data.locked == true
+              && roundStatus(eid, cid, rid) == 'open';
+            // Juri boleh mengubah suara miliknya HANYA jika belum locked (setelah operator membuka kunci)
+            allow update: if isAdmin()
+              || (hasJudgeSession(eid)
+                  && request.resource.data.judgeId == myJudgeId(eid)
+                  && resource.data.locked == false
+                  && roundStatus(eid, cid, rid) == 'open');
+            allow delete: if isAdmin();
+          }
+        }
+      }
+
+      // ---------------- audit log ----------------
+      match /auditLogs/{logId} {
+        allow read, create: if isAdmin();
+        allow update, delete: if false;
+      }
+
+      // ---------------- hasil dipublikasikan (layar publik) ----------------
+      match /published/{docId} {
+        allow read: if true;
+        allow write: if isAdmin();
+      }
+    }
+  }
+}
