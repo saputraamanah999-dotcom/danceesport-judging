@@ -31,7 +31,7 @@ import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import type { JudgeSessionDoc, WithId } from "@/lib/types";
 
-const APP_VERSION = "2.0.0";
+const APP_VERSION = "2.1.0";
 
 type Status = "idle" | "running" | "ok" | "fail";
 interface ProbeResult {
@@ -331,7 +331,7 @@ export default function DebugTab({ actor, eventId }: { actor: string; eventId: s
             <tbody className="divide-y divide-slate-100">
               <tr>
                 <td className="py-2 pr-3 font-mono text-xs font-bold text-rose-700">permission-denied</td>
-                <td className="py-2 text-slate-600">Jalankan <code className="rounded bg-slate-100 px-1 font-mono">npm run deploy:firebase</code> (rules belum terpasang) atau cek operator aktif di tab Pengaturan.</td>
+                <td className="py-2 text-slate-600">Rules belum terpasang/versi lama. Paling cepat: buka <b>/operator</b>, login, lalu pakai panel <b>"Pasang Rules"</b> (tombol Salin Rules → tempel di Firebase Console → Publish). Atau jalankan <code className="rounded bg-slate-100 px-1 font-mono">npm run deploy:firebase</code> dari komputer.</td>
               </tr>
               <tr>
                 <td className="py-2 pr-3 font-mono text-xs font-bold text-rose-700">auth/operation-not-allowed</td>

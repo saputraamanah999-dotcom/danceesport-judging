@@ -18,13 +18,27 @@ import {
   type Firestore,
 } from "firebase/firestore";
 
+/**
+ * Konfigurasi web Firebase bersifat PUBLIK (dibundel ke setiap klien & dilindungi
+ * Firestore Rules — bukan rahasia). Nilai di bawah hanya FALLBACK agar build Vercel
+ * tetap jalan tanpa Environment Variables; override kapan saja lewat NEXT_PUBLIC_*.
+ */
+const FALLBACK_CONFIG = {
+  apiKey: "AIzaSyA1TPwYoHa9mti9tITdMzJzZ9xZDl7IcI8",
+  authDomain: "danceeco-650ec.firebaseapp.com",
+  projectId: "danceeco-650ec",
+  storageBucket: "danceeco-650ec.firebasestorage.app",
+  messagingSenderId: "833963818055",
+  appId: "1:833963818055:web:8dbbc4ec6b8ed420e34562",
+};
+
 export const firebaseConfig = {
-  apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY ?? "",
-  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN ?? "",
-  projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ?? "",
-  storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET ?? "",
-  messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID ?? "",
-  appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID ?? "",
+  apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY || FALLBACK_CONFIG.apiKey,
+  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN || FALLBACK_CONFIG.authDomain,
+  projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || FALLBACK_CONFIG.projectId,
+  storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || FALLBACK_CONFIG.storageBucket,
+  messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || FALLBACK_CONFIG.messagingSenderId,
+  appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID || FALLBACK_CONFIG.appId,
 };
 
 export const isClient = typeof window !== "undefined";

@@ -184,4 +184,21 @@ d("firestore.rules (emulator)", () => {
     await assertFails(judgeDb("dev1").doc("events/E1/private/judgePins").get());
     await assertFails(judgeDb("dev1").collection("events/E1/judgeSessions").get());
   });
+
+  it("klaim operator pertama: akun ber-email bisa klaim dirinya; akun lain & anonim tidak bisa", async () => {
+    // Token dengan klaim email (meniru akun Email/Password operator).
+    // Instance Firestore dibuat SEKALI per uid (connectFirestoreEmulator hanya boleh sekali).
+    const claimFs = env.authenticatedContext("newOp1", { email: "op@x.com" }).firestore();
+    await assertSucceeds(
+      claimFs.doc("admins/newOp1").set({ email: "op@x.com", role: "operator", active: true })
+    );
+    // Setelah klaim sukses, si klaimer memang kini operator (isAdmin() lolos).
+    // Yang DITOLAK: akun lain (belum admin) mengubah dokumen admin milik orang lain...
+    const otherFs = env.authenticatedContext("otherOp", { email: "other@x.com" }).firestore();
+    await assertFails(otherFs.doc("admins/newOp1").update({ active: false }));
+    await assertFails(otherFs.doc("admins/newOp1").delete());
+    // ...dan akun anonim (tanpa email) tidak bisa klaim admin sama sekali.
+    const anonJudgeFs = env.authenticatedContext("judgeAnon").firestore();
+    await assertFails(anonJudgeFs.doc("admins/judgeAnon").set({ email: "x@x.com", active: true }));
+  });
 });

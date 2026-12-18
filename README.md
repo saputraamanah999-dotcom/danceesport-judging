@@ -52,14 +52,20 @@ Password **tidak** disimpan di Firestore atau kode — hanya di Firebase Auth (t
 
 ```bash
 npm install
-npm run setup             # buat akun operator + collection awal + cek rules & provider
-npm run deploy:firebase   # deploy firestore.rules + firestore.indexes.json
+npm run setup             # OPSIONAL (hanya PC): buat akun operator + collection awal + cek rules
+npm run deploy:firebase   # deploy firestore.rules + firestore.indexes.json (alternatif: panel "Pasang Rules" di /operator)
 npm run dev               # http://localhost:3000
 ```
 
-`npm run setup` otomatis:
+**Login operator sekarang otomatis (tanpa npm run setup):** begitu login pertama berhasil,
+aplikasi langsung membuat dokumen `admins/{uid}` (klaim diri sendiri, dijaga rules — hanya akun
+ber-email yang bisa, juri anonim tidak). Bila Firestore Rules belum terpasang di server, halaman
+login menampilkan **panel "Pasang Rules"**: tombol **Salin Rules** → tempel di Firebase Console →
+Firestore Database → Rules → **Publish** → tap **Coba Lagi**. Semuanya bisa dari HP.
+
+`npm run setup` (jika dijalankan dari PC) tetap melakukan:
 1. membuat/memperbarui akun operator dari `.env.setup`,
-2. menulis `admins/{uid}`,
+2. menulis `admins/{uid}` lebih awal,
 3. membuat `events/__bootstrap` (dokumen teknis agar collection langsung ada; diabaikan aplikasi),
 4. memeriksa provider Email/Password & Anonymous (memberi petunjuk bila belum aktif),
 5. memeriksa apakah rules ter-deploy sama dengan `firestore.rules` lokal.
@@ -188,7 +194,7 @@ saat ronde tutup, suara locked tidak bisa diubah juri, publik hanya bisa baca `p
 - ✅ Peserta gugur tidak hilang dari database (status `eliminated`, bukan delete; rollback tersedia).
 - ✅ Kategori kembar nama tampil sebagai satu hasil dengan satu poin (groupKey + penggabungan poin).
 - ✅ Kategori & peserta baru tampil sesuai urutan pembuatan (counters + transaksi).
-- ✅ Admin masuk dengan gdeyudi86@gmail.com / yudi123 dan tercatat di collection `admins` (oleh `npm run setup`).
+- ✅ Admin masuk dengan gdeyudi86@gmail.com / yudi123 dan **otomatis terdaftar** di collection `admins` pada login pertama (klaim diri, tanpa `npm run setup`).
 - ✅ Tekan lama / klik kanan tidak memunculkan menu salin di HP maupun desktop (CSS + hook, pengecualian kolom ketik).
 - ✅ Seluruh aplikasi berjalan di paket Spark tanpa Cloud Functions.
 
@@ -225,7 +231,7 @@ empat ronde, kuota, multi-dansa maks 5, toggle nama, edit skor admin (dengan ala
 
 - **Repo GitHub**: `saputraamanah999-dotcom/danceesport-judging` (branch `main`) — setiap push otomatis di-build & deploy Vercel.
 - **URL produksi**: `https://danceesport-judging.vercel.app`
-- **Env**: sudah terbawa lewat `.env.production` yang di-commit (config Firebase web bersifat publik & dilindungi rules). Bisa ditimpa kapan saja di Vercel → Project → Settings → Environment Variables.
+- **Env**: config web Firebase bersifat publik & dilindungi rules; nilai fallback sudah tertanam di `src/lib/firebase.ts` sehingga build tidak pernah gagal walau tanpa Environment Variables. File `.env.production` **tidak lagi di-commit** (sesuai permintaan) — untuk override, isi Environment Variables di Vercel → Project → Settings. Contoh struktur variabel ada di dokumentasi, tidak perlu file .env di repo.
 
 **Dua langkah WAJIB di dashboard (sekali):**
 
@@ -241,10 +247,26 @@ empat ronde, kuota, multi-dansa maks 5, toggle nama, edit skor admin (dengan ala
 | Gejala | Solusi |
 | --- | --- |
 | Buka URL Vercel → 404 / minta login Vercel | Deployment Protection (SSO) masih aktif — matikan di Settings → Deployment Protection (lihat bagian 16) |
-| `permission-denied` saat login operator | Jalankan `npm run setup`, lalu `npm run deploy:firebase`; pastikan akun ada di `admins` |
+| `permission-denied` saat login operator / "mental" kembali ke login | Halaman login sekarang menampilkan panel **"Pasang Rules"**: Salin Rules → Firebase Console → Firestore → Rules → Publish → Coba Lagi. Sekali ini saja. |
 | Juri tidak bisa masuk | PIN salah / juri nonaktif / rules belum di-deploy |
 | Data tidak muncul realtime | Cek chip koneksi; pastikan Internet; Firestore persistent cache akan menyambung ulang sendiri |
 | `npm run test:rules` gagal | Jalankan emulator dulu: `npx firebase-tools emulators:start --only firestore` |
+
+---
+
+## 18. Perbaikan 18 Desember 2026
+
+- **Bug login operator (bounce/"mental") diperbaiki**: penyebabnya bukan password — dokumen `admins/{uid}`
+  belum ada dan rules lama menolak membuatnya, sehingga aplikasi langsung signOut diam-diam. Sekarang:
+  login pertama **otomatis mendaftarkan operator** (klaim diri dijaga rules; juri anonim tidak bisa klaim),
+  dan bila rules belum terpasang, tampil **panel perbaikan sekali-klik** (Salin Rules → Publish → Coba Lagi)
+  lengkap dengan pesan error berbahasa manusia — tidak ada lagi pentalan tanpa penjelasan.
+- Teks footer login *"Akun operator dibuat oleh npm run setup"* dihapus.
+- `firestore.rules`: aturan klaim operator pertama (+ tes rules di emulator & tes parity snippet).
+- `.env.production` dikeluarkan dari repo (gitignore); config web Firebase memakai fallback publik
+  di `src/lib/firebase.ts` — build Vercel aman tanpa Environment Variables.
+- Pesan error login diperjelas (provider belum aktif, domain belum terdaftar, koneksi, dsb.),
+  versi aplikasi naik ke **v2.1.0** (terlihat di tab Debug & Perbaikan).
 
 ---
 

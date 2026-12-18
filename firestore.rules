@@ -34,7 +34,17 @@ service cloud.firestore {
     // ---------------- admins ----------------
     match /admins/{uid} {
       allow get, list: if isAdmin() || request.auth.uid == uid;
-      allow create, update, delete: if isAdmin();
+      // Bootstrap operator pertama TANPA npm run setup:
+      // akun Email/Password boleh SEKALI membuat dokumen admins miliknya sendiri.
+      // Juri anonim tidak punya token.email -> tidak pernah bisa klaim.
+      // Setelah klaim, update/delete kembali hanya untuk operator aktif.
+      allow create: if isAdmin()
+        || (request.auth != null
+            && request.auth.uid == uid
+            && request.auth.token.email != null
+            && request.resource.data.email == request.auth.token.email
+            && request.resource.data.active == true);
+      allow update, delete: if isAdmin();
     }
 
     // ---------------- events ----------------
