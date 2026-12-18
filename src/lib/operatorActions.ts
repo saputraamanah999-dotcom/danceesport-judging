@@ -140,6 +140,71 @@ export async function setActiveRound(actor: string, eventId: string, catId: stri
   await logAudit(eventId, { actor, action: "AKTIF_UBAH", detail: `Kategori/ronde aktif diganti` });
 }
 
+/**
+ * GO-LIVE 1 KLIK (V3.1): buka ronde + set kategori/ronde aktif + konfirmasi SEMUA sesi juri
+ * dalam SATU batch — semua tablet juri berubah dalam <1 detik lewat onSnapshot,
+ * tanpa perlu konfirmasi per perangkat dan tanpa refresh.
+ */
+export async function openRoundLive(actor: string, eventId: string, catId: string, roundId: string, roundLabel: string) {
+  const db = getDb();
+  const batch = writeBatch(db);
+  batch.update(doc(db, "events", eventId), { activeCategoryId: catId, activeRoundId: roundId });
+  batch.update(doc(db, "events", eventId, "categories", catId, "rounds", roundId), {
+    status: "open",
+    openedAt: serverTimestamp(),
+    openedBy: actor,
+  });
+  const sessions = await getDocs(collection(db, "events", eventId, "judgeSessions"));
+  let confirmed = 0;
+  sessions.forEach((s) => {
+    if ((s.data() as { confirmed?: boolean }).confirmed !== true) {
+      batch.update(s.ref, { confirmed: true });
+      confirmed++;
+    }
+  });
+  await batch.commit();
+  await logAudit(eventId, {
+    actor,
+    action: "RONDE_BUKA",
+    detail: `Ronde ${roundLabel} GO-LIVE 1 klik${confirmed > 0 ? ` — ${confirmed} sesi juri ikut dikonfirmasi` : ""}`,
+  });
+}
+
+/**
+ * Aktifkan kategori dari kartu (tab Kategori): pilih ronde target otomatis —
+ * ronde aktif bila milik kategori ini, kalau tidak ada ronde pertama kategori —
+ * lalu go-live via openRoundLive. Kategori tanpa ronde tetap sekadar "aktif".
+ */
+export async function activateCategoryLive(actor: string, eventId: string, catId: string, catName: string) {
+  const db = getDb();
+  const evSnap = await getDoc(doc(db, "events", eventId));
+  const ev = (evSnap.data() ?? {}) as { activeCategoryId?: string | null; activeRoundId?: string | null };
+  let roundId: string | null = null;
+  let roundLabel = "";
+  if (ev.activeCategoryId === catId && ev.activeRoundId) {
+    const rSnap = await getDoc(doc(db, "events", eventId, "categories", catId, "rounds", ev.activeRoundId));
+    if (rSnap.exists()) {
+      const r = rSnap.data() as { index: number; type: string };
+      roundId = rSnap.id;
+      roundLabel = `${r.index} ${r.type}`;
+    }
+  }
+  if (!roundId) {
+    const rs = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds"), orderBy("index"), limit(1)));
+    if (!rs.empty) {
+      const r = rs.docs[0].data() as { index: number; type: string };
+      roundId = rs.docs[0].id;
+      roundLabel = `${r.index} ${r.type}`;
+    }
+  }
+  if (roundId) {
+    await openRoundLive(actor, eventId, catId, roundId, roundLabel);
+  } else {
+    await setActiveRound(actor, eventId, catId, null);
+    await logAudit(eventId, { actor, action: "AKTIF_UBAH", detail: `Kategori ${catName} aktif — belum punya ronde, buat ronde dulu agar juri bisa menilai` });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Juri
 // ---------------------------------------------------------------------------
@@ -232,6 +297,50 @@ export async function reorderDocs(
   batch.update(doc(db, [...basePath, swapWith.id].join("/")), { order: sorted[idx].order });
   await batch.commit();
   await logAudit(eventId, { actor, action: "URUT_UBAH", detail: `Urutan ${label} digeser ${dir > 0 ? "turun" : "naik"}` });
+}
+
+/**
+ * Murni (tanpa Firestore): susun ulang daftar sehingga `id` menempati
+ * `targetIndex` pada susunan akhir. Dipakai geser-drag & "pindah ke posisi".
+ */
+export function computeNewOrder(list: WithId<{ order: number }>[], id: string, targetIndex: number): WithId<{ order: number }>[] {
+  const sorted = [...list].sort((a, b) => a.order - b.order);
+  const from = sorted.findIndex((x) => x.id === id);
+  if (from < 0) return sorted;
+  const t = Math.max(0, Math.min(sorted.length - 1, targetIndex));
+  if (t === from) return sorted;
+  const next = [...sorted];
+  const [moved] = next.splice(from, 1);
+  next.splice(t, 0, moved);
+  return next;
+}
+
+/** Pindahkan dokumen ke posisi target (semua `order` yang berubah ditulis dalam satu batch). */
+export async function moveDocTo(
+  actor: string,
+  eventId: string,
+  basePath: string[],
+  list: WithId<{ order: number }>[],
+  id: string,
+  targetIndex: number,
+  label: string
+): Promise<void> {
+  const sorted = [...list].sort((a, b) => a.order - b.order);
+  const next = computeNewOrder(sorted, id, targetIndex);
+  if (next === sorted) return;
+  const db = getDb();
+  const batch = writeBatch(db);
+  let changes = 0;
+  next.forEach((x, i) => {
+    if (x.order !== i) {
+      batch.update(doc(db, [...basePath, x.id].join("/")), { order: i });
+      changes++;
+    }
+  });
+  if (changes === 0) return;
+  await batch.commit();
+  const finalPos = next.findIndex((x) => x.id === id) + 1;
+  await logAudit(eventId, { actor, action: "URUT_UBAH", detail: `${label} dipindah ke posisi ${finalPos}/${next.length}` });
 }
 
 export async function revokeSession(actor: string, eventId: string, uid: string, judgeId: string) {

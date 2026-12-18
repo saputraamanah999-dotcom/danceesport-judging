@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useEventData } from "@/lib/eventContext";
-import { createRound, updateRound, setRoundStatus, deleteRound, resetRound, performElimination, rollbackElimination, setActiveRound } from "@/lib/operatorActions";
+import { createRound, updateRound, setRoundStatus, deleteRound, resetRound, performElimination, rollbackElimination, setActiveRound, openRoundLive } from "@/lib/operatorActions";
 import { evaluateElimination, type TieResolution } from "@/lib/elimination";
 import { suggestQuota } from "@/lib/scoring";
 import { ROUND_TYPES } from "@/lib/types";
@@ -34,12 +34,12 @@ export default function RoundsTab({ actor }: { actor: string }) {
   const doOpen = async (r: WithId<RoundDoc>) => {
     const ok = await modal.confirm({
       title: `Buka ronde ${r.index} (${r.type})?`,
-      message: "Tablet juri langsung ikut pindah dan bisa mulai memilih. Kuota pilihan juri = kuota ronde.",
+      message: "Tablet juri langsung ikut pindah dan bisa mulai memilih. Semua sesi juri yang menunggu ikut dikonfirmasi otomatis.",
       confirmLabel: "Buka Ronde",
     });
     if (!ok) return;
-    await setRoundStatus(actor, eventId, activeCategory!.id, r.id, "open", `${r.index} ${r.type}`);
-    toast("success", "Ronde dibuka — semua tablet ikut pindah otomatis");
+    await openRoundLive(actor, eventId, activeCategory!.id, r.id, `${r.index} ${r.type}`);
+    toast("success", "Ronde GO-LIVE — semua tablet juri langsung aktif tanpa refresh");
   };
 
   const doClose = async (r: WithId<RoundDoc>) => {
@@ -195,7 +195,7 @@ export default function RoundsTab({ actor }: { actor: string }) {
                   )}
                   <button onClick={() => doQuota(r)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Kuota</button>
                   {!isActive && r.status !== "finalized" && (
-                    <button onClick={() => setActiveRound(actor, eventId, activeCategory!.id, r.id).then(() => toast("success", "Ronde diaktifkan")).catch((e) => toast("error", e.message))} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Aktifkan</button>
+                    <button onClick={() => openRoundLive(actor, eventId, activeCategory!.id, r.id, `${r.index} ${r.type}`).then(() => toast("success", "Ronde GO-LIVE — juri langsung aktif")).catch((e) => toast("error", e.message))} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Buka & Aktifkan</button>
                   )}
                   <button onClick={() => doResetRound(r)} className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100">Reset</button>
                   <button onClick={() => doDeleteRound(r)} className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100">Hapus</button>

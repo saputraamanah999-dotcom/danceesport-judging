@@ -29,21 +29,23 @@ Identitas: **I Gede Yudi Septian Permana, S.Or., M.Pd** · Cloud Firestore Real-
    - **Aktifkan PIN**: juri wajib PIN — pastikan PIN tiap juri diisi di tab Juri.
 3. Tab **Juri** → tambah juri satu-satu ATAU **Buat cepat N juri** (mis. 6 → otomatis "Juri 1"–"Juri 6"). Untuk setiap juri: **Nama** (ubah), **PIN** (bila mode PIN), **Tugas** (pilih kategori yang boleh dinilai; kosong = semua), **Aktif/Nonaktif**.
 4. Tab **Kategori** → **Impor dari Katalog** → (opsional: cari & centang sebagian) → **Impor Semua**. Hasil: 38 kategori resmi (116 baris dokumen) langsung tersedia, lengkap dengan dance-nya. Nama bisa diperbaiki lewat tombol **Nama** — ejaan asli dokumen dipertahankan saat impor.
+   - **Mengubah urutan**: *pencet lama* kartu kategori (~setengah detik) lalu **geser** ke posisi tujuan (bekerja dengan jari di HP/tablet); garis biru menunjukkan tempat jatuh, urutan tersimpan otomatis. Alternatif: tombol **↑ ↓** atau **⇅ Posisi** (ketik nomor posisi, mis. 40 → 1).
 5. Tab **Kategori → Master Dance** (kelola) → aktif/nonaktifkan dance, ganti nama, urutkan, tambah dance baru.
 6. Tab **Peserta** → pilih kategori → **Tambah** (tap "Oto" untuk nomor otomatis) atau **Impor Massal** (tempel `no dada,nama` dari Excel). Cari/filter/hapus massal lewat checkbox; **Riwayat** menampilkan rekap penilaian peserta per ronde.
-7. Tab **Ronde & Eliminasi** → pilih kategori aktif → **Buat Ronde** (Penyisihan → Perempat Final → Semi Final → Final; kuota otomatis, bisa diubah **Kuota**) → **Buka**.
+7. Tab **Ronde & Eliminasi** → pilih kategori aktif → **Buat Ronde** (Penyisihan → Perempat Final → Semi Final → Final; kuota otomatis, bisa diubah **Kuota**).
 
 ## D. Saat perlombaan berjalan
 
-1. **Buka** ronde → semua tablet juri otomatis pindah ke ronde tersebut.
-2. Pantau tab **Monitor** (matriks juri × peserta realtime) atau chip status di **Ronde & Eliminasi** (Menunggu juri / Sebagian / Semua juri / Terkunci).
-3. Setelah selesai → **Tutup** ronde → **Gerbang Eliminasi**:
+1. **GO-LIVE 1 klik (V3.1)**: tombol **Aktifkan** pada kartu kategori (tab Kategori) atau **Buka & Aktifkan** pada ronde (tab Ronde & Eliminasi) sekaligus: menetapkan kategori/ronde aktif, **membuka ronde**, dan **mengonfirmasi SEMUA sesi juri** yang menunggu — dalam satu tulisan batch. Semua tablet juri berubah **< 1 detik** lewat listener real-time, **tanpa refresh** dan tanpa konfirmasi per perangkat.
+2. Juri yang login **saat ronde sudah terbuka** juga langsung terkonfirmasi otomatis (tidak perlu dikonfirmasi ulang di tab Juri). Konfirmasi manual per perangkat tetap tersedia di tab Juri bila diperlukan.
+3. Pantau tab **Monitor** (matriks juri × peserta realtime) atau chip status di **Ronde & Eliminasi** (Menunggu juri / Sebagian / Semua juri / Terkunci).
+4. Setelah selesai → **Tutup** ronde → **Gerbang Eliminasi**:
    - checklist hijau/merah menunjukkan syarat yang belum terpenuhi;
    - bila seri di garis kuota: pilih **Loloskan semua / Gugurkan semua / Pilih manual**;
    - centang "Saya sudah memeriksa hasilnya" → **Eksekusi** (atau **Finalisasi** untuk Final).
    - Lolos otomatis masuk ronde berikutnya; **Rollback** tersedia selama ronde berikutnya masih kosong.
-4. Salah buka ronde / perlu penjurian ulang? → **Reset** (menghapus draft+suara ronde itu saja).
-5. Tab **Hasil & Rekap** → pilih kategori + ronde:
+5. Salah buka ronde / perlu penjurian ulang? → **Reset** (menghapus draft+suara ronde itu saja).
+6. Tab **Hasil & Rekap** → pilih kategori + ronde:
    - Ronde recall: urutan berdasarkan **total tanda** (jangan disamakan dengan ranking final).
    - Final: **Skating System Rule 10** (satu dance) / **Rule 11** (multi-dance), termasuk dead-heat.
    - **Cetak Hasil (A4/PDF)** / **Cetak Rekap Juri** / **Cetak Daftar Peserta** / **Export CSV** / **Export Excel**.

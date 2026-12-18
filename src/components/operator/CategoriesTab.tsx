@@ -9,16 +9,17 @@
  * - Cari & filter, pilih banyak, hapus massal, gabung/urai, aktifkan kategori
  *   (status diambil dari listener Firestore, bukan teks lokal).
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useEventData } from "@/lib/eventContext";
 import {
   createCategory,
   updateCategory,
   deleteCategory,
   reorderDocs,
+  moveDocTo,
   mergeCategories,
   unmergeCategory,
-  setActiveRound,
+  activateCategoryLive,
   setCategoryActive,
   importCategoriesFromCatalog,
   addEventDance,
@@ -30,7 +31,7 @@ import { MAX_DANCES, isValidCustomDanceCode } from "@/lib/dances";
 import { CATEGORY_CATALOG_GROUPS, CATEGORY_CATALOG_ROW_COUNT, type CatalogGroup } from "@/lib/categoryCatalog";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
-import type { DanceDoc } from "@/lib/types";
+import type { CategoryDoc, DanceDoc, WithId } from "@/lib/types";
 
 export default function CategoriesTab({ actor }: { actor: string }) {
   const { eventId, categories, event, eventDances, activeCategory } = useEventData();
@@ -211,8 +212,8 @@ export default function CategoriesTab({ actor }: { actor: string }) {
   const doActivate = async (id: string, cname: string) => {
     setBusyId(id);
     try {
-      await setActiveRound(actor, eventId, id, null);
-      toast("success", `${cname} diaktifkan`);
+      await activateCategoryLive(actor, eventId, id, cname);
+      toast("success", `${cname} GO-LIVE — ronde dibuka & semua juri langsung bisa menilai`);
     } catch (e) {
       toast("error", (e as Error).message);
     }
@@ -257,6 +258,114 @@ export default function CategoriesTab({ actor }: { actor: string }) {
     reorderDocs(actor, eventId, ["events", eventId, "categories"], categories, id, dir, "kategori").catch((e) =>
       toast("error", e.message)
     );
+
+  // ---- V3.1: geser-drag urutan kategori — PENCET LAMA (~0,35 dtk) lalu geser ke posisi tujuan ----
+  // Bekerja dengan jari (HP/tablet) dan mouse. Urutan otomatis tersimpan real-time ke Firestore.
+  const catList = useMemo(() => [...categories].sort((a, b) => a.order - b.order), [categories]);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState<{ id: string; before: boolean } | null>(null);
+  const pressRef = useRef<{ id: string; pointerId: number; el: HTMLDivElement; x: number; y: number; hold: boolean } | null>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dragOverRef = useRef<{ id: string; before: boolean } | null>(null);
+  const stopScrollRef = useRef<((e: TouchEvent) => void) | null>(null);
+
+  const clearHold = () => {
+    if (holdTimerRef.current) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  };
+  const stopScrollBlock = () => {
+    if (stopScrollRef.current) {
+      document.removeEventListener("touchmove", stopScrollRef.current);
+      stopScrollRef.current = null;
+    }
+  };
+  useEffect(() => () => {
+    clearHold();
+    stopScrollBlock();
+  }, []);
+
+  const onCardPointerDown = (e: React.PointerEvent<HTMLDivElement>, id: string) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button, input, a, label")) return; // tombol/checkbox tetap berfungsi normal
+    pressRef.current = { id, pointerId: e.pointerId, el: e.currentTarget, x: e.clientX, y: e.clientY, hold: false };
+    clearHold();
+    holdTimerRef.current = setTimeout(() => {
+      const p = pressRef.current;
+      if (!p) return;
+      p.hold = true;
+      try {
+        p.el.setPointerCapture(p.pointerId);
+      } catch {
+        /* tanpa capture pun drag tetap bekerja selama jari di atas kartu */
+      }
+      stopScrollRef.current = (ev: TouchEvent) => ev.preventDefault();
+      document.addEventListener("touchmove", stopScrollRef.current, { passive: false });
+      dragOverRef.current = null;
+      setDragId(id);
+      navigator.vibrate?.(40);
+    }, 350);
+  };
+
+  const onCardPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const p = pressRef.current;
+    if (!p) return;
+    if (!p.hold) {
+      if (Math.hypot(e.clientX - p.x, e.clientY - p.y) > 12) clearHold(); // bergeser sebelum lama = batalkan (scroll normal)
+      return;
+    }
+    const hit = document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-catid]") as HTMLElement | null;
+    const tid = hit?.getAttribute("data-catid") ?? null;
+    if (!tid || tid === dragId) {
+      dragOverRef.current = null;
+      setDragOver(null);
+      return;
+    }
+    const rect = hit!.getBoundingClientRect();
+    const before = e.clientY < rect.top + rect.height / 2;
+    dragOverRef.current = { id: tid, before };
+    setDragOver({ id: tid, before });
+  };
+
+  const endDrag = (commit: boolean) => {
+    clearHold();
+    stopScrollBlock();
+    pressRef.current = null;
+    const dragging = dragId;
+    const over = dragOverRef.current;
+    dragOverRef.current = null;
+    setDragOver(null);
+    setDragId(null);
+    if (!dragging || !commit || !over) return;
+    const fromIdx = catList.findIndex((c) => c.id === dragging);
+    const tIdx = catList.findIndex((c) => c.id === over.id);
+    if (fromIdx < 0 || tIdx < 0 || fromIdx === tIdx) return;
+    const afterRemoval = fromIdx < tIdx ? tIdx - 1 : tIdx;
+    moveCategoryTo(dragging, over.before ? afterRemoval : afterRemoval + 1);
+  };
+
+  const moveCategoryTo = (id: string, targetIndex: number) => {
+    moveDocTo(actor, eventId, ["events", eventId, "categories"], catList, id, targetIndex, "Kategori")
+      .then(() => toast("success", "Urutan kategori tersimpan"))
+      .catch((e) => toast("error", (e as Error).message));
+  };
+
+  const doMoveTo = async (c: WithId<CategoryDoc>) => {
+    const v = await modal.prompt({
+      title: `Pindah “${c.name}”`,
+      message: `Nomor posisi tujuan (1-${catList.length}). Kategori lain menyesuaikan otomatis.`,
+      initial: String(c.order + 1),
+      confirmLabel: "Pindahkan",
+    });
+    if (v == null) return;
+    const n = parseInt(v, 10);
+    if (!Number.isFinite(n) || n < 1 || n > catList.length) {
+      toast("warn", `Isi angka 1-${catList.length}`);
+      return;
+    }
+    moveCategoryTo(c.id, n - 1);
+  };
 
   return (
     <div className="space-y-4">
@@ -352,6 +461,9 @@ export default function CategoriesTab({ actor }: { actor: string }) {
 
       {/* Daftar */}
       <section className="space-y-2">
+        <p className="px-1 text-xs font-semibold text-slate-500">
+          💡 Pencet <b>lama</b> kartu (~setengah detik) lalu <b>geser</b> ke posisi tujuan — urutan langsung tersimpan real-time. Bisa juga pakai tombol ↑ ↓ atau ⇅ Posisi.
+        </p>
         {filtered.map((c) => {
           const twinCount = grouped.get(c.groupKey) ?? 1;
           const isActiveCat = event?.activeCategoryId === c.id;
@@ -359,9 +471,23 @@ export default function CategoriesTab({ actor }: { actor: string }) {
           return (
             <div
               key={c.id}
-              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-white p-3.5 shadow-card ${
-                selected.has(c.id) ? "border-red-300" : isActiveCat ? "border-brand-400 ring-2 ring-brand-100" : "border-slate-200"
-              }`}
+              data-catid={c.id}
+              onPointerDown={(e) => onCardPointerDown(e, c.id)}
+              onPointerMove={onCardPointerMove}
+              onPointerUp={() => endDrag(true)}
+              onPointerCancel={() => endDrag(false)}
+              onContextMenu={(e) => {
+                if (dragId || pressRef.current) e.preventDefault();
+              }}
+              className={`flex select-none flex-wrap items-center justify-between gap-2 rounded-xl border bg-white p-3.5 shadow-card transition-[border-width,opacity] ${
+                dragId === c.id
+                  ? "relative z-10 border-brand-500 opacity-70 ring-2 ring-brand-400"
+                  : selected.has(c.id)
+                    ? "border-red-300"
+                    : isActiveCat
+                      ? "border-brand-400 ring-2 ring-brand-100"
+                      : "border-slate-200"
+              } ${dragOver && dragOver.id === c.id ? (dragOver.before ? "border-t-4 border-t-brand-600" : "border-b-4 border-b-brand-600") : ""}`}
             >
               <div className="flex items-center gap-3">
                 <input type="checkbox" checked={selected.has(c.id)} onChange={() => toggleSelect(c.id)} className="h-4 w-4" />
@@ -408,6 +534,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
                 <button onClick={() => doEditDances(c.id, c.dances, c.name)} className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50">Dance</button>
                 <button onClick={() => move(c.id, -1)} className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-bold hover:bg-slate-50">↑</button>
                 <button onClick={() => move(c.id, 1)} className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs font-bold hover:bg-slate-50">↓</button>
+                <button onClick={() => doMoveTo(c)} className="rounded-lg border border-brand-300 bg-brand-50 px-2.5 py-1.5 text-xs font-bold text-brand-700 hover:bg-brand-100">⇅ Posisi</button>
                 {twinCount > 1 && (
                   <button
                     onClick={() => unmergeCategory(actor, eventId, c.id, c.name).then(() => toast("success", "Gabungan diurai")).catch((e) => toast("error", e.message))}
@@ -424,11 +551,16 @@ export default function CategoriesTab({ actor }: { actor: string }) {
         {filtered.length === 0 && (
           <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
             {categories.length === 0
-              ? "Belum ada kategori. Buat manual di atas, atau klik “Impor dari Katalog” untuk memuat seluruh 116 baris dokumen kategori."
+              ? "Belum ada kategori. Buat manual di atas, atau klik “Impor dari Katalog” untuk memuat seluruh 116 baris dokumen resmi (= 38 kategori lengkap dengan dance-nya)."
               : "Tidak ada kategori yang cocok dengan pencarian/filter."}
           </div>
         )}
       </section>
+      {dragId && (
+        <div className="pointer-events-none fixed inset-x-3 bottom-4 z-50 mx-auto w-fit rounded-full bg-brand-600 px-4 py-2 text-center text-xs font-extrabold text-white shadow-lg">
+          Mode geser aktif — lepaskan jari di posisi tujuan, urutan otomatis tersimpan
+        </div>
+      )}
     </div>
   );
 }

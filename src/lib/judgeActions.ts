@@ -95,11 +95,20 @@ export async function loginJudge(input: { eventId: string; judgeId: string; judg
   const judgeData = judgeSnap.data() as { name?: string; active?: boolean };
   if (judgeData.active === false) throw new Error(`Juri nomor ${input.judgeOrder} sedang dinonaktifkan operator`);
 
+  // V3.1 auto-konfirmasi: bila ronde aktif sedang OPEN, juri yang baru masuk langsung
+  // bisa menilai — operator tidak perlu mengonfirmasi ulang per perangkat di tengah lomba.
+  const evData = (evSnap.data() ?? {}) as { activeCategoryId?: string | null; activeRoundId?: string | null };
+  let roundOpenNow = false;
+  if (evData.activeCategoryId && evData.activeRoundId) {
+    const rSnap = await getDoc(doc(db, "events", input.eventId, "categories", evData.activeCategoryId, "rounds", evData.activeRoundId));
+    roundOpenNow = (rSnap.data() as { status?: string } | undefined)?.status === "open";
+  }
+
   try {
     await setDoc(doc(db, "events", input.eventId, "judgeSessions", uid), {
       judgeId: judgeRef.id,
       ...(input.pin ? { pin: input.pin.trim() } : {}),
-      confirmed: false,
+      confirmed: roundOpenNow,
       createdAt: serverTimestamp(),
     });
   } catch {
