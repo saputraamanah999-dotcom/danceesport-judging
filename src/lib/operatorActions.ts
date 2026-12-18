@@ -644,6 +644,74 @@ export async function bulkImportParticipants(actor: string, eventId: string, cat
   return { added, skipped };
 }
 
+/**
+ * Murni (tanpa Firestore): pilih peserta kategori asal yang boleh disalin ke tujuan.
+ * Duplikat dilewati berdasarkan NO DADA atau NAMA (dinormalisasi) yang sudah ada di tujuan.
+ */
+export function pickCopyableParticipants(
+  source: { bib: string; name: string }[],
+  existingBibs: Set<string>,
+  existingNames: Set<string>
+): { copiable: { bib: string; name: string }[]; skipped: number } {
+  const copiable: { bib: string; name: string }[] = [];
+  let skipped = 0;
+  for (const p of source) {
+    if (existingBibs.has(p.bib) || existingNames.has(normalizeName(p.name))) {
+      skipped += 1;
+      continue;
+    }
+    copiable.push({ bib: p.bib, name: p.name });
+    existingBibs.add(p.bib);
+    existingNames.add(normalizeName(p.name));
+  }
+  return { copiable, skipped };
+}
+
+/**
+ * V3.2 — Terapkan peserta dari kategori SEJENIS (nama sama, dance berbeda):
+ * salin semua peserta kategori asal ke kategori tujuan (idempoten — no dada/nama
+ * yang sudah ada dilewati). Urutan mengikuti kategori asal; status selalu "active";
+ * dance & ronde kategori tujuan tetap dikelola terpisah.
+ */
+export async function copyParticipantsFromCategory(actor: string, eventId: string, fromCatId: string, toCatId: string): Promise<{ copied: number; skipped: number }> {
+  if (fromCatId === toCatId) err("Kategori asal dan tujuan sama");
+  const db = getDb();
+  const fromSnap = await getDocs(query(collection(db, "events", eventId, "categories", fromCatId, "participants"), orderBy("order")));
+  if (fromSnap.empty) return { copied: 0, skipped: 0 };
+  const toSnap = await getDocs(collection(db, "events", eventId, "categories", toCatId, "participants"));
+  const { copiable, skipped } = pickCopyableParticipants(
+    fromSnap.docs.map((d) => d.data() as { bib: string; name: string }),
+    new Set(toSnap.docs.map((d) => d.id)),
+    new Set(toSnap.docs.map((d) => normalizeName((d.data() as { name: string }).name)))
+  );
+  if (copiable.length === 0) return { copied: 0, skipped };
+  let copied = 0;
+  await runTransaction(db, async (tx) => {
+    const counterRef = doc(db, "events", eventId, "counters", "main");
+    const counterSnap = await tx.get(counterRef);
+    let nextOrder = (counterSnap.exists() ? (counterSnap.data().nextParticipantOrder ?? 1) : 1) as number;
+    copiable.forEach((p) => {
+      tx.set(doc(db, "events", eventId, "categories", toCatId, "participants", p.bib), {
+        bib: p.bib,
+        name: p.name,
+        order: nextOrder,
+        status: "active",
+        eliminatedInRoundId: null,
+        createdAt: serverTimestamp(),
+      });
+      nextOrder += 1;
+      copied += 1;
+    });
+    tx.set(counterRef, { nextParticipantOrder: nextOrder }, { merge: true });
+  });
+  await logAudit(eventId, {
+    actor,
+    action: "PESERTA_TERAPKAN",
+    detail: `Terapkan peserta antar kategori sejenis: ${copied} disalin, ${skipped} dilewati (sudah ada)`,
+  });
+  return { copied, skipped };
+}
+
 export async function updateParticipant(actor: string, eventId: string, catId: string, bib: string, patch: { name?: string }) {
   await updateDoc(doc(getDb(), "events", eventId, "categories", catId, "participants", bib), patch);
   await logAudit(eventId, { actor, action: "PESERTA_UBAH", detail: `No. ${bib} diubah`, after: patch });

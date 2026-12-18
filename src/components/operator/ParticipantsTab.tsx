@@ -7,17 +7,19 @@
  * - Riwayat penilaian per peserta: rekap tanda recall per ronde (dibaca langsung dari Firestore
  *   saat dialog dibuka — data terbaru, bukan cache layar).
  */
-import { useMemo, useState } from "react";
-import { collection, getDocs } from "firebase/firestore";
+import { useEffect, useMemo, useState } from "react";
+import { collection, getDocs, query } from "firebase/firestore";
 import { getDb, isClient } from "@/lib/firebase";
 import { useEventData } from "@/lib/eventContext";
-import { addParticipant, updateParticipant, deleteParticipant, bulkImportParticipants, parseBulkParticipants, reorderDocs } from "@/lib/operatorActions";
+import { useLiveQuery } from "@/lib/useLiveQuery";
+import { addParticipant, updateParticipant, deleteParticipant, bulkImportParticipants, parseBulkParticipants, reorderDocs, copyParticipantsFromCategory } from "@/lib/operatorActions";
+import { normalizeName } from "@/lib/normalize";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
-import type { RoundDoc, VoteDoc, WithId } from "@/lib/types";
+import type { CategoryDoc, ParticipantDoc, RoundDoc, VoteDoc, WithId } from "@/lib/types";
 
 export default function ParticipantsTab({ actor }: { actor: string }) {
-  const { eventId, categories, participants, activeCategory, activeRound, rounds } = useEventData();
+  const { eventId, categories, activeCategory, activeRound, rounds } = useEventData();
   const modal = useModal();
   const toast = useToast();
   const [catId, setCatId] = useState<string>("");
@@ -33,7 +35,42 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
   const chosenCat = categories.find((c) => c.id === catId) ?? activeCategory ?? categories[0] ?? null;
   const displayCatId = chosenCat?.id ?? "";
 
-  const sorted = useMemo(() => [...participants].sort((a, b) => a.order - b.order), [participants]);
+  // V3.2: daftar peserta mengikuti kategori yang DIPILIH di dropdown (listener lokal,
+  // real-time) — bukan kategori aktif, agar tidak salah tampil/salah salin.
+  const chosenParticipantsLQ = useLiveQuery<ParticipantDoc>(
+    eventId && displayCatId && isClient ? query(collection(getDb(), "events", eventId, "categories", displayCatId, "participants")) : null
+  );
+  const chosenParticipants = chosenParticipantsLQ.data;
+
+  // Kategori SEJENIS: nama sama (dinormalisasi), dance berbeda — untuk tombol "Terapkan".
+  const sameNameSiblings = useMemo(() => {
+    if (!chosenCat) return [];
+    const key = normalizeName(chosenCat.name);
+    if (!key) return [];
+    return categories.filter((c) => c.id !== chosenCat.id && normalizeName(c.name) === key);
+  }, [categories, chosenCat]);
+  const [sibCounts, setSibCounts] = useState<Record<string, number>>({});
+  useEffect(() => {
+    let alive = true;
+    setSibCounts({});
+    (async () => {
+      const out: Record<string, number> = {};
+      for (const s of sameNameSiblings) {
+        try {
+          const snap = await getDocs(collection(getDb(), "events", eventId, "categories", s.id, "participants"));
+          out[s.id] = snap.size;
+        } catch {
+          out[s.id] = 0;
+        }
+      }
+      if (alive) setSibCounts(out);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [sameNameSiblings, eventId, displayCatId]);
+
+  const sorted = useMemo(() => [...chosenParticipants].sort((a, b) => a.order - b.order), [chosenParticipants]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -51,12 +88,12 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
 
   // Nomor dada otomatis: bilangan bulat terbesar yang sudah dipakai + 1
   const suggestBib = useMemo(() => {
-    const nums = participants
+    const nums = chosenParticipants
       .map((p) => parseInt(p.bib, 10))
       .filter((n) => Number.isFinite(n) && n >= 0);
     const next = nums.length ? Math.max(...nums) + 1 : 1;
     return String(next);
-  }, [participants]);
+  }, [chosenParticipants]);
 
   const doAdd = async () => {
     if (!displayCatId) return toast("warn", "Pilih kategori dulu");
@@ -88,6 +125,30 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
     try {
       const res = await bulkImportParticipants(actor, eventId, displayCatId, rows);
       toast("success", `${res.added.length} peserta ditambahkan, ${res.skipped.length} dilewati (no dada duplikat)`);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+    setBusy(false);
+  };
+
+  // V3.2: terapkan (salin) peserta dari kategori sejenis — nama sama, dance berbeda
+  const doCopyFrom = async (s: WithId<CategoryDoc>) => {
+    if (!chosenCat) return;
+    const ok = await modal.confirm({
+      title: `Terapkan peserta dari "${s.name}" (dance ${s.dances.join(", ")})?`,
+      message: `Semua peserta kategori itu disalin ke kategori ini (dance ${chosenCat.dances.join(", ")}). No. dada/nama yang sudah ada dilewati. Dance & ronde kategori ini tetap dikelola terpisah.`,
+      confirmLabel: "Terapkan",
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const res = await copyParticipantsFromCategory(actor, eventId, s.id, chosenCat.id);
+      toast(
+        "success",
+        res.copied > 0
+          ? `${res.copied} peserta disalin${res.skipped > 0 ? `, ${res.skipped} dilewati (sudah ada)` : ""}`
+          : `Tidak ada yang perlu disalin${res.skipped > 0 ? ` — ${res.skipped} peserta sudah ada di sini` : " (kategori asal kosong)"}`
+      );
     } catch (e) {
       toast("error", (e as Error).message);
     }
@@ -211,6 +272,30 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
         </div>
       </section>
 
+      {/* V3.2: Terapkan peserta dari kategori sejenis (nama sama, dance beda) */}
+      {chosenCat && sameNameSiblings.length > 0 && (
+        <section className="rounded-2xl border border-brand-300 bg-brand-50 p-4 shadow-card">
+          <div className="text-xs font-extrabold text-brand-800">
+            ⇄ Kategori sejenis ditemukan — nama sama “{chosenCat.name}” dengan dance berbeda:
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {sameNameSiblings.map((s) => (
+              <button
+                key={s.id}
+                onClick={() => doCopyFrom(s)}
+                disabled={busy}
+                className="rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-brand-700 disabled:opacity-50"
+              >
+                Terapkan dari dance {s.dances.join(", ")} · {sibCounts[s.id] ?? "…"} peserta
+              </button>
+            ))}
+          </div>
+          <p className="mt-1.5 text-[11px] font-semibold text-brand-700">
+            Satu klik menyalin seluruh peserta kategori itu ke kategori ini — idempoten (no. dada/nama yang sudah ada dilewati). Dance & ronde kategori ini tetap dikelola terpisah.
+          </p>
+        </section>
+      )}
+
       {/* Tambah peserta */}
       {chosenCat && (
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
@@ -326,13 +411,13 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
                   <td className="px-3 py-2 text-right">
                     <div className="inline-flex gap-1.5">
                       <button
-                        onClick={() => reorderDocs(actor, eventId, ["events", eventId, "categories", displayCatId, "participants"], participants, p.id, -1, "peserta").catch((e) => toast("error", e.message))}
+                        onClick={() => reorderDocs(actor, eventId, ["events", eventId, "categories", displayCatId, "participants"], chosenParticipants, p.id, -1, "peserta").catch((e) => toast("error", e.message))}
                         className="rounded-md border border-slate-200 px-1.5 py-1 text-xs font-bold hover:bg-slate-50"
                       >
                         ↑
                       </button>
                       <button
-                        onClick={() => reorderDocs(actor, eventId, ["events", eventId, "categories", displayCatId, "participants"], participants, p.id, 1, "peserta").catch((e) => toast("error", e.message))}
+                        onClick={() => reorderDocs(actor, eventId, ["events", eventId, "categories", displayCatId, "participants"], chosenParticipants, p.id, 1, "peserta").catch((e) => toast("error", e.message))}
                         className="rounded-md border border-slate-200 px-1.5 py-1 text-xs font-bold hover:bg-slate-50"
                       >
                         ↓
@@ -348,8 +433,8 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
                 <tr>
                   <td colSpan={6} className="px-3 py-8 text-center text-sm text-slate-500">
                     {displayCatId
-                      ? participants.length === 0
-                        ? "Belum ada peserta. Gunakan tambah manual, nomor otomatis, atau Impor Massal."
+                      ? chosenParticipants.length === 0
+                        ? "Belum ada peserta. Gunakan tombol ⇄ Terapkan di atas untuk menyalin dari kategori sejenis, atau tambah manual / Impor Massal."
                         : "Tidak ada peserta yang cocok dengan pencarian/filter."
                       : "Buat kategori terlebih dahulu di tab Kategori."}
                   </td>

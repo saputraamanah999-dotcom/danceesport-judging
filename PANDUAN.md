@@ -31,7 +31,8 @@ Identitas: **I Gede Yudi Septian Permana, S.Or., M.Pd** · Cloud Firestore Real-
 4. Tab **Kategori** → **Impor dari Katalog** → (opsional: cari & centang sebagian) → **Impor Semua**. Hasil: 38 kategori resmi (116 baris dokumen) langsung tersedia, lengkap dengan dance-nya. Nama bisa diperbaiki lewat tombol **Nama** — ejaan asli dokumen dipertahankan saat impor.
    - **Mengubah urutan**: *pencet lama* kartu kategori (~setengah detik) lalu **geser** ke posisi tujuan (bekerja dengan jari di HP/tablet); garis biru menunjukkan tempat jatuh, urutan tersimpan otomatis. Alternatif: tombol **↑ ↓** atau **⇅ Posisi** (ketik nomor posisi, mis. 40 → 1).
 5. Tab **Kategori → Master Dance** (kelola) → aktif/nonaktifkan dance, ganti nama, urutkan, tambah dance baru.
-6. Tab **Peserta** → pilih kategori → **Tambah** (tap "Oto" untuk nomor otomatis) atau **Impor Massal** (tempel `no dada,nama` dari Excel). Cari/filter/hapus massal lewat checkbox; **Riwayat** menampilkan rekap penilaian peserta per ronde.
+6. Tab **Peserta** → pilih kategori → **Tambah** (tap "Oto" untuk nomor otomatis) atau **Impor Massal** (tempel `no dada,nama` dari Excel). Cari/filter/hapus massal lewat checkbox; **Riwayat** menampilkan rekap penilaian peserta per ronde. Daftar peserta selalu mengikuti kategori yang dipilih di dropdown.
+   - **Terapkan peserta antar kategori sejenis (V3.2)**: bila ada kategori LAIN dengan nama sama tapi dance berbeda (mis. "Hallo" dance C dan "Hallo" dance R), di tab Peserta muncul tombol **⇄ Terapkan dari dance …** — satu klik menyalin seluruh peserta kategori itu ke kategori ini (idempoten: no. dada/nama yang sudah ada dilewati). Dance & ronde tiap kategori tetap dikelola terpisah.
 7. Tab **Ronde & Eliminasi** → pilih kategori aktif → **Buat Ronde** (Penyisihan → Perempat Final → Semi Final → Final; kuota otomatis, bisa diubah **Kuota**).
 
 ## D. Saat perlombaan berjalan
@@ -58,6 +59,7 @@ Identitas: **I Gede Yudi Septian Permana, S.Or., M.Pd** · Cloud Firestore Real-
 3. **Pilih nomor juri** (tombol besar; nomor nonaktif tampak coret).
 4. Bila event memakai PIN → isi PIN → **MASUK**.
 5. Pilih **dance** (tab atas, mis. C/R/S/J/PD), ketuk kartu peserta yang lolos (Final: ketuk berurutan untuk nomori 1,2,3,…), cek angka `x/kuota dipilih` → **Kirim** → terkirim & terkunci.
+   - **Setiap dance mulai dari kosong (V3.2)** — pilihan dance sebelumnya TIDAK terbawa. Dance yang sudah terkirim (✓) bila dibuka lagi hanya menampilkan nilai terkirimnya (terkunci).
 6. **Kosongkan** bila salah semua. Refresh/tablet mati → pilihan pulih otomatis.
 7. Bila nomor juri diambil alih perangkat lain → tablet ini terkunci otomatis (pemberitahuan merah). Bukan error — lapor operator bila keliru.
 

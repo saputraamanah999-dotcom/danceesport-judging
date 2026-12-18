@@ -103,14 +103,22 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dances.join(",")]);
 
-  // Inisialisasi seleksi saat ronde/dansa berganti: coba pulihkan dari IndexedDB
+  // Inisialisasi seleksi saat ronde/dansa berganti: MULAI DARI KOSONG (V3.2 —
+  // pilihan dansa sebelumnya TIDAK boleh terbawa/tercentang otomatis), lalu
+  // pulihkan draft dansa INI dari IndexedDB bila ada; dansa terkirim menampilkan
+  // isi suara terkuncinya.
   useEffect(() => {
     dirtyRef.current = false;
     appliedRemoteRef.current = 0;
     setRestoredMsg(null);
-    if (!roundId || !dance || !judgeId || !isClient) {
-      setRecall(new Set());
-      setRanking({});
+    setRecall(new Set());
+    setRanking({});
+    if (!roundId || !dance || !judgeId || !isClient) return;
+    const lockedVote = votes.find((v) => v.dance === dance && v.locked);
+    if (lockedVote) {
+      // dansa ini sudah terkirim: tampilkan isi suara terkunci (hanya baca)
+      setRecall(new Set(lockedVote.recall ?? []));
+      setRanking(lockedVote.ranking ?? {});
       return;
     }
     let alive = true;
@@ -130,6 +138,18 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roundId, dance, judgeId]);
+
+  // Bila suara terkunci untuk dansa ini datang belakangan (listener votes selesai
+  // setelah mount), tampilkan isinya selama perangkat tidak sedang menyunting.
+  const lockedVoteTs = votes.find((v) => v.dance === dance && v.locked)?.submittedAt?.seconds ?? 0;
+  useEffect(() => {
+    if (dirtyRef.current) return;
+    const lockedVote = votes.find((v) => v.dance === dance && v.locked);
+    if (!lockedVote) return;
+    setRecall(new Set(lockedVote.recall ?? []));
+    setRanking(lockedVote.ranking ?? {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dance, lockedVoteTs]);
 
   // Adopsi remote HANYA bila tidak ada perubahan lokal yang belum tersimpan
   const remoteTs = remoteDraft?.updatedAt?.seconds ?? 0;
