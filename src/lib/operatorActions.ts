@@ -89,6 +89,23 @@ export async function updateEvent(
   await logAudit(eventId, { actor, action: "EVENT_UBAH", detail: `Diubah: ${Object.keys(patch).join(", ")}`, after: patch });
 }
 
+/**
+ * V3.3 — Saklar otomatisasi ronde (kartu "Otomatisasi Ronde" di tab Ronde & Eliminasi):
+ * gugur otomatis, lanjutkan otomatis, dan resolusi seri untuk mode otomatis.
+ */
+export async function setEventAutomation(
+  actor: string,
+  eventId: string,
+  patch: { autoEliminate?: boolean; autoAdvance?: boolean; autoTieResolution?: "all" | "eliminate" }
+) {
+  await updateDoc(doc(getDb(), "events", eventId), patch);
+  const label: string[] = [];
+  if (patch.autoEliminate !== undefined) label.push(`Gugur otomatis ${patch.autoEliminate ? "AKTIF" : "MATI"}`);
+  if (patch.autoAdvance !== undefined) label.push(`Lanjutkan otomatis ${patch.autoAdvance ? "AKTIF" : "MATI"}`);
+  if (patch.autoTieResolution !== undefined) label.push(`Resolusi seri: ${patch.autoTieResolution === "all" ? "loloskan semua" : "gugurkan semua"}`);
+  await logAudit(eventId, { actor, action: "OTOMATISASI_UBAH", detail: label.join(" · "), after: patch });
+}
+
 /** Ganti kode lomba (dipakai juri untuk login) dengan validasi keunikan. */
 export async function updateEventCode(actor: string, eventId: string, code: string): Promise<void> {
   const cleanCode = code.trim().toUpperCase();
@@ -111,6 +128,7 @@ export async function deleteEventFull(actor: string, eventId: string): Promise<v
       await deleteDoc(doc(db, `events/${eventId}/categories/${cid}/rounds/${rid}`));
     }
     await deleteAllDocs(`events/${eventId}/categories/${cid}/participants`);
+    await deleteAllDocs(`events/${eventId}/categories/${cid}/participantsTrash`);
     await deleteDoc(doc(db, `events/${eventId}/categories/${cid}`));
   }
   await deleteAllDocs(`events/${eventId}/auditLogs`);
@@ -717,7 +735,11 @@ export async function updateParticipant(actor: string, eventId: string, catId: s
   await logAudit(eventId, { actor, action: "PESERTA_UBAH", detail: `No. ${bib} diubah`, after: patch });
 }
 
-/** Hapus peserta HANYA jika kategori belum punya suara sama sekali. */
+/**
+ * Hapus peserta HANYA jika kategori belum punya suara sama sekali.
+ * V3.3 PEMULIHAN: peserta dipindahkan ke tong sampah (participantsTrash) sebelum
+ * dihapus, sehingga penghapusan tak sengaja bisa dipulihkan kembali.
+ */
 export async function deleteParticipant(actor: string, eventId: string, catId: string, bib: string) {
   const db = getDb();
   const rounds = await getDocs(collection(db, "events", eventId, "categories", catId, "rounds"));
@@ -727,8 +749,56 @@ export async function deleteParticipant(actor: string, eventId: string, catId: s
       err(`No. dada ${bib} tidak bisa dihapus: kategori ini sudah memiliki suara juri. Gunakan eliminasi untuk menggugurkan peserta.`);
     }
   }
-  await deleteDoc(doc(db, "events", eventId, "categories", catId, "participants", bib));
-  await logAudit(eventId, { actor, action: "PESERTA_HAPUS", detail: `No. ${bib} dihapus (belum ada suara)` });
+  const ref = doc(db, "events", eventId, "categories", catId, "participants", bib);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) err(`No. dada ${bib} tidak ditemukan`);
+  const data = snap.data() as { name?: string };
+  await setDoc(doc(db, "events", eventId, "categories", catId, "participantsTrash", bib), {
+    ...data,
+    bib,
+    name: data.name ?? bib,
+    deletedAt: serverTimestamp(),
+    deletedBy: actor,
+  });
+  await deleteDoc(ref);
+  await logAudit(eventId, { actor, action: "PESERTA_HAPUS", detail: `No. ${bib} dihapus — masih bisa dipulihkan lewat panel Pemulihan Peserta` });
+}
+
+// ---------------------------------------------------------------------------
+// Pemulihan peserta (V3.3): pulihkan yang terhapus & aktifkan kembali yang gugur
+// ---------------------------------------------------------------------------
+
+/** Pulihkan peserta dari tong sampah ke daftar peserta (status aktif kembali). */
+export async function restoreParticipantFromTrash(actor: string, eventId: string, catId: string, bib: string): Promise<string> {
+  const db = getDb();
+  const trashRef = doc(db, "events", eventId, "categories", catId, "participantsTrash", bib);
+  const trashSnap = await getDoc(trashRef);
+  if (!trashSnap.exists()) err(`No. dada ${bib} tidak ada di daftar pemulihan`);
+  const data = trashSnap.data() as { name?: string; order?: number };
+  const partRef = doc(db, "events", eventId, "categories", catId, "participants", bib);
+  const partSnap = await getDoc(partRef);
+  if (partSnap.exists()) err(`No. dada ${bib} sudah ada di daftar peserta — tidak perlu dipulihkan`);
+  await setDoc(partRef, {
+    bib,
+    name: data.name ?? bib,
+    order: data.order ?? 9999,
+    status: "active",
+    eliminatedInRoundId: null,
+    createdAt: serverTimestamp(),
+  });
+  await deleteDoc(trashRef);
+  const name = data.name ?? bib;
+  await logAudit(eventId, { actor, action: "PESERTA_PULIHKAN", detail: `No. ${bib} - ${name} dipulihkan dari daftar terhapus` });
+  return name;
+}
+
+/** Aktifkan kembali peserta yang gugur (mis. eliminasi tak sengaja / keputusan changed). */
+export async function restoreEliminatedParticipant(actor: string, eventId: string, catId: string, bib: string, name: string) {
+  await updateDoc(doc(getDb(), "events", eventId, "categories", catId, "participants", bib), {
+    status: "active",
+    eliminatedInRoundId: null,
+  });
+  await logAudit(eventId, { actor, action: "PESERTA_PULIHKAN", detail: `No. ${bib} - ${name} diaktifkan kembali (sebelumnya gugur)` });
 }
 
 // ---------------------------------------------------------------------------
@@ -976,6 +1046,76 @@ export async function performElimination(
     });
 
     return { advanced, eliminated, nextRoundId };
+  });
+}
+
+/**
+ * V3.3 LANJUTKAN OTOMATIS tanpa eliminasi (autoAdvance ON + autoEliminate OFF):
+ * semua peserta AKTIF lolos ke ronde berikutnya, tidak ada yang digugurkan.
+ * Satu transaksi: validasi ulang status ronde + kelengkapan suara, finalisasi ronde,
+ * buat ronde berikutnya, set kategori/ronde aktif, tulis audit log.
+ */
+export async function advanceAllParticipants(
+  actor: string,
+  eventId: string,
+  catId: string,
+  data: EliminationContextData
+): Promise<{ advanced: string[]; nextRoundId: string | null }> {
+  const db = getDb();
+  const roundRef = doc(db, "events", eventId, "categories", catId, "rounds", data.round.id);
+
+  return runTransaction(db, async (tx) => {
+    const roundSnap = await tx.get(roundRef);
+    if (!roundSnap.exists()) err("Ronde tidak ditemukan");
+    const round = roundSnap.data() as { type: RoundType; index: number; status: string };
+    if (round.status !== "closed") err(`Ronde belum ditutup (status: ${round.status})`);
+
+    // Validasi ulang kelengkapan suara di dalam transaksi (id deterministik {judgeId}_{dance})
+    const activeJudges = data.judges.filter((j) => j.active);
+    const voteRefs = activeJudges.flatMap((j) =>
+      data.dances.map((d) => doc(db, "events", eventId, "categories", catId, "rounds", data.round.id, "votes", `${j.id}_${d}`))
+    );
+    const voteSnaps = await Promise.all(voteRefs.map((r) => tx.get(r)));
+    if (voteSnaps.some((s) => !s.exists())) err("Belum semua juri aktif mengirim nilai untuk semua dansa");
+
+    const activeBibs = data.participants.filter((p) => p.status === "active").map((p) => p.bib);
+    if (activeBibs.length === 0) err("Tidak ada peserta aktif untuk dilanjutkan");
+
+    tx.update(roundRef, {
+      status: "finalized",
+      advancedBibs: activeBibs,
+      eliminatedBibs: [],
+      version: increment(1),
+    });
+
+    let nextRoundId: string | null = null;
+    const nextType = nextRoundType(round.type);
+    if (nextType) {
+      nextRoundId = doc(collection(db, "events", eventId, "categories", catId, "rounds")).id;
+      tx.set(doc(db, "events", eventId, "categories", catId, "rounds", nextRoundId), {
+        type: nextType,
+        index: round.index + 1,
+        quota: suggestQuota(nextType, activeBibs.length),
+        status: "pending",
+        advancedBibs: [],
+        eliminatedBibs: [],
+        version: 0,
+        createdAt: serverTimestamp(),
+      });
+      tx.update(doc(db, "events", eventId), { activeCategoryId: catId, activeRoundId: nextRoundId });
+    } else {
+      tx.update(doc(db, "events", eventId), { activeCategoryId: catId, activeRoundId: null });
+    }
+
+    tx.set(doc(collection(db, "events", eventId, "auditLogs")), {
+      actor,
+      action: "RONDE_LANJUT",
+      detail: `Ronde ${round.index} (${round.type}): ${activeBibs.length} peserta lanjut ke ${nextType ?? "akhir kategori"} tanpa eliminasi (lanjutkan otomatis)`,
+      after: { advanced: activeBibs, nextRoundId },
+      createdAt: serverTimestamp(),
+    });
+
+    return { advanced: activeBibs, nextRoundId };
   });
 }
 

@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useEventData } from "@/lib/eventContext";
-import { createRound, updateRound, setRoundStatus, deleteRound, resetRound, performElimination, rollbackElimination, setActiveRound, openRoundLive } from "@/lib/operatorActions";
+import { createRound, updateRound, setRoundStatus, deleteRound, resetRound, performElimination, rollbackElimination, setActiveRound, openRoundLive, setEventAutomation } from "@/lib/operatorActions";
 import { evaluateElimination, type TieResolution } from "@/lib/elimination";
 import { suggestQuota } from "@/lib/scoring";
 import { ROUND_TYPES } from "@/lib/types";
@@ -85,8 +85,27 @@ export default function RoundsTab({ actor }: { actor: string }) {
     }
   };
 
+  // V3.3: saklar otomatisasi (gugur otomatis / lanjutkan otomatis / resolusi seri)
+  const doAutomation = async (patch: Parameters<typeof setEventAutomation>[2]) => {
+    try {
+      await setEventAutomation(actor, eventId, patch);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
   return (
     <div className="space-y-4">
+      {/* V3.3: OTOMATISASI RONDE — gugur otomatis & lanjutkan otomatis */}
+      <AutomationCard
+        actor={actor}
+        eventId={eventId}
+        autoEliminate={event?.autoEliminate === true}
+        autoAdvance={event?.autoAdvance === true}
+        autoTieResolution={event?.autoTieResolution ?? "all"}
+        onToggle={doAutomation}
+      />
+
       {/* Kontrol kategori aktif */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
         <h2 className="text-base font-extrabold text-slate-900">Kategori Aktif</h2>
@@ -217,6 +236,93 @@ export default function RoundsTab({ actor }: { actor: string }) {
         )}
       </section>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// V3.3: Kartu OTOMATISASI RONDE — dua saklar besar yang wajib terlihat operator
+// ---------------------------------------------------------------------------
+
+function AutomationCard({
+  actor,
+  eventId,
+  autoEliminate,
+  autoAdvance,
+  autoTieResolution,
+  onToggle,
+}: {
+  actor: string;
+  eventId: string;
+  autoEliminate: boolean;
+  autoAdvance: boolean;
+  autoTieResolution: "all" | "eliminate";
+  onToggle: (patch: { autoEliminate?: boolean; autoAdvance?: boolean; autoTieResolution?: "all" | "eliminate" }) => void;
+}) {
+  const anyOn = autoEliminate || autoAdvance;
+  return (
+    <section className={`rounded-2xl border bg-white p-5 shadow-card ${anyOn ? "border-emerald-300 ring-2 ring-emerald-100" : "border-slate-200"}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-base font-extrabold text-slate-900">⚙️ Otomatisasi Ronde</h2>
+        <span className={`rounded-full px-3 py-1 text-[11px] font-extrabold ${anyOn ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-500"}`}>
+          {anyOn ? "AKTIF — sistem berjalan sendiri" : "MATI — proses manual"}
+        </span>
+      </div>
+      <div className="mt-3 grid gap-3 md:grid-cols-2">
+        {/* Saklar 1: GUGUR OTOMATIS */}
+        <button
+          onClick={() => onToggle({ autoEliminate: !autoEliminate })}
+          className={`flex items-start gap-3 rounded-xl border p-4 text-left transition ${autoEliminate ? "border-emerald-400 bg-emerald-50" : "border-slate-300 bg-white hover:bg-slate-50"}`}
+        >
+          <span
+            className={`mt-0.5 flex h-6 w-11 flex-none items-center rounded-full p-0.5 transition ${autoEliminate ? "justify-end bg-emerald-500" : "justify-start bg-slate-300"}`}
+          >
+            <span className={`h-5 w-5 rounded-full bg-white shadow ${autoEliminate ? "bg-emerald-600" : ""}`} />
+          </span>
+          <span>
+            <span className={`block text-sm font-extrabold ${autoEliminate ? "text-emerald-800" : "text-slate-700"}`}>
+              Gugur Otomatis {autoEliminate ? "— ON" : "— OFF"}
+            </span>
+            <span className="mt-0.5 block text-xs font-semibold leading-relaxed text-slate-600">
+              Saat ronde ditutup &amp; semua suara lengkap, peserta di bawah kuota — termasuk yang tidak dapat tanda/nilai sama sekali — langsung ditandai <b>GUGUR</b> otomatis, tanpa klik Eksekusi Eliminasi.
+            </span>
+          </span>
+        </button>
+        {/* Saklar 2: LANJUTKAN OTOMATIS */}
+        <button
+          onClick={() => onToggle({ autoAdvance: !autoAdvance })}
+          className={`flex items-start gap-3 rounded-xl border p-4 text-left transition ${autoAdvance ? "border-emerald-400 bg-emerald-50" : "border-slate-300 bg-white hover:bg-slate-50"}`}
+        >
+          <span
+            className={`mt-0.5 flex h-6 w-11 flex-none items-center rounded-full p-0.5 transition ${autoAdvance ? "justify-end bg-emerald-500" : "justify-start bg-slate-300"}`}
+          >
+            <span className={`h-5 w-5 rounded-full bg-white shadow ${autoAdvance ? "bg-emerald-600" : ""}`} />
+          </span>
+          <span>
+            <span className={`block text-sm font-extrabold ${autoAdvance ? "text-emerald-800" : "text-slate-700"}`}>
+              Lanjutkan Otomatis {autoAdvance ? "— ON" : "— OFF"}
+            </span>
+            <span className="mt-0.5 block text-xs font-semibold leading-relaxed text-slate-600">
+              Begitu <b>semua juri selesai mengirim</b>, ronde langsung ditutup, diolah, ronde berikutnya dibuat &amp; GO-LIVE sendiri — semua tablet juri otomatis pindah ke Perempat Final/Semi Final dst. tanpa refresh.
+            </span>
+          </span>
+        </button>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        <label className="text-xs font-bold uppercase text-slate-500">Resolusi seri otomatis (garis kuota):</label>
+        <select
+          value={autoTieResolution}
+          onChange={(e) => onToggle({ autoTieResolution: e.target.value as "all" | "eliminate" })}
+          disabled={!autoEliminate && !autoAdvance}
+          className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold outline-none focus:border-brand-600 disabled:opacity-50"
+        >
+          <option value="all">Loloskan semua yang seri (aman)</option>
+          <option value="eliminate">Gugurkan semua yang seri</option>
+        </select>
+        <span className="text-[11px] font-semibold text-slate-400">
+          Otomatisasi berjalan di perangkat operator selama halaman ini terbuka. Ronde Final otomatis menjadi finalisasi hasil.
+        </span>
+      </div>
+    </section>
   );
 }
 

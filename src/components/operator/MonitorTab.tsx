@@ -2,14 +2,30 @@
 
 import { useMemo } from "react";
 import { useEventData } from "@/lib/eventContext";
+import { evaluateAutomation, judgesForCategory } from "@/lib/automation";
 
 /** Monitor live: tabel juri x peserta realtime (draft vs terkirim). */
 export default function MonitorTab() {
-  const { judges, participants, votes, drafts, activeCategory, activeRound } = useEventData();
+  const { event, judges, participants, votes, drafts, activeCategory, activeRound } = useEventData();
 
   const dances = activeCategory?.dances ?? [];
   const sortedJudges = useMemo(() => [...judges].sort((a, b) => a.order - b.order), [judges]);
   const sortedParts = useMemo(() => [...participants].sort((a, b) => a.order - b.order), [participants]);
+
+  // V3.3: status otomatisasi & progres menuju lanjut otomatis
+  const autoState = useMemo(() => {
+    if (!activeCategory || !activeRound) return null;
+    return evaluateAutomation({
+      dances,
+      judges: judges.map((j) => ({ id: j.id, name: j.name, active: j.active, allowedCategories: j.allowedCategories })),
+      votes: votes.map((v) => ({ judgeId: v.judgeId, dance: v.dance })),
+      categoryId: activeCategory.id,
+      activeParticipants: participants.filter((p) => p.status === "active").length,
+    });
+  }, [activeCategory, activeRound, dances, judges, votes, participants]);
+  const autoAdvanceOn = event?.autoAdvance === true;
+  const autoEliminateOn = event?.autoEliminate === true;
+  const eligibleCount = autoState ? judgesForCategory(autoState.eligibleJudges, activeCategory?.id ?? null).length : 0;
 
   if (!activeRound || !activeCategory) {
     return (
@@ -36,9 +52,24 @@ export default function MonitorTab() {
   return (
     <div className="space-y-4">
       <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-card">
-        <h2 className="text-base font-extrabold text-slate-900">
-          Monitor — {activeCategory.name} · Ronde {activeRound.index} {activeRound.type}
-        </h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-base font-extrabold text-slate-900">
+            Monitor — {activeCategory.name} · Ronde {activeRound.index} {activeRound.type}
+          </h2>
+          {autoEliminateOn && (
+            <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-[10px] font-extrabold text-emerald-800">⚙️ Gugur otomatis: ON</span>
+          )}
+          {autoAdvanceOn && (
+            <span className="rounded-full bg-brand-100 px-2.5 py-1 text-[10px] font-extrabold text-brand-700">⚙️ Lanjutkan otomatis: ON</span>
+          )}
+        </div>
+        {autoAdvanceOn && autoState && activeRound.status === "open" && (
+          <p className={`mt-2 rounded-lg px-3 py-2 text-xs font-extrabold ${autoState.complete ? "bg-emerald-50 text-emerald-800" : "bg-slate-50 text-slate-600"}`}>
+            {autoState.complete
+              ? "✅ Semua juri selesai — sistem otomatis menutup ronde, memproses gugur/batal, lalu langsung pindah ke ronde berikutnya..."
+              : `⏳ Lanjut otomatis: menunggu suara ${autoState.received}/${autoState.expected} sel (juri ${eligibleCount} × dansa ${dances.length})`}
+          </p>
+        )}
         <p className="mt-1 text-xs text-slate-500">
           <span className="mr-3"><span className="mr-1 inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" />terkirim</span>
           <span className="mr-3"><span className="mr-1 inline-block h-2.5 w-2.5 rounded-full bg-blue-500" />draft</span>

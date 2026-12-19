@@ -33,7 +33,13 @@ Identitas: **I Gede Yudi Septian Permana, S.Or., M.Pd** · Cloud Firestore Real-
 5. Tab **Kategori → Master Dance** (kelola) → aktif/nonaktifkan dance, ganti nama, urutkan, tambah dance baru.
 6. Tab **Peserta** → pilih kategori → **Tambah** (tap "Oto" untuk nomor otomatis) atau **Impor Massal** (tempel `no dada,nama` dari Excel). Cari/filter/hapus massal lewat checkbox; **Riwayat** menampilkan rekap penilaian peserta per ronde. Daftar peserta selalu mengikuti kategori yang dipilih di dropdown.
    - **Terapkan peserta antar kategori sejenis (V3.2)**: bila ada kategori LAIN dengan nama sama tapi dance berbeda (mis. "Hallo" dance C dan "Hallo" dance R), di tab Peserta muncul tombol **⇄ Terapkan dari dance …** — satu klik menyalin seluruh peserta kategori itu ke kategori ini (idempoten: no. dada/nama yang sudah ada dilewati). Dance & ronde tiap kategori tetap dikelola terpisah.
+   - **Pemulihan Peserta (V3.3)**: peserta yang dihapus tidak hilang selamanya — masuk panel **♻ Pemulihan Peserta** di tab Peserta dan bisa dipulihkan satu klik. Peserta yang **gugur** (termasuk hasil gugur otomatis) juga bisa diaktifkan kembali lewat panel yang sama atau tombol **Pulihkan** pada baris peserta.
 7. Tab **Ronde & Eliminasi** → pilih kategori aktif → **Buat Ronde** (Penyisihan → Perempat Final → Semi Final → Final; kuota otomatis, bisa diubah **Kuota**).
+8. **Otomatisasi Ronde (V3.3)** — kartu di atas tab Ronde & Eliminasi, dua saklar besar:
+   - **Gugur Otomatis**: saat ronde ditutup & semua suara lengkap, peserta di bawah kuota (termasuk yang tidak dapat tanda/nilai sama sekali) langsung ditandai GUGUR — tanpa klik Eksekusi Eliminasi.
+   - **Lanjutkan Otomatis**: begitu semua juri selesai mengirim, ronde otomatis ditutup, diolah, ronde berikutnya dibuat & **GO-LIVE sendiri** — semua tablet juri langsung pindah ke Perempat Final/Semi Final dst. tanpa refresh.
+   - **Resolusi seri otomatis**: bila ada seri di garis kuota saat mode otomatis — pilih "Loloskan semua yang seri" (aman) atau "Gugurkan semua yang seri".
+   - Otomatisasi berjalan di perangkat operator selama halaman `/operator` terbuka; bila gagal (mis. data janggal) sistem berhenti dan memberi pesan — proses manual tetap tersedia.
 
 ## D. Saat perlombaan berjalan
 
@@ -45,6 +51,7 @@ Identitas: **I Gede Yudi Septian Permana, S.Or., M.Pd** · Cloud Firestore Real-
    - bila seri di garis kuota: pilih **Loloskan semua / Gugurkan semua / Pilih manual**;
    - centang "Saya sudah memeriksa hasilnya" → **Eksekusi** (atau **Finalisasi** untuk Final).
    - Lolos otomatis masuk ronde berikutnya; **Rollback** tersedia selama ronde berikutnya masih kosong.
+   - Dengan **Gugur Otomatis/Lanjutkan Otomatis aktif (V3.3)**, langkah ini berjalan sendiri — Monitor menampilkan progres "menunggu suara x/y" lalu pesan otomatisnya.
 5. Salah buka ronde / perlu penjurian ulang? → **Reset** (menghapus draft+suara ronde itu saja).
 6. Tab **Hasil & Rekap** → pilih kategori + ronde:
    - Ronde recall: urutan berdasarkan **total tanda** (jangan disamakan dengan ranking final).
@@ -73,6 +80,7 @@ Identitas: **I Gede Yudi Septian Permana, S.Or., M.Pd** · Cloud Firestore Real-
 | Gejala | Penanganan |
 | --- | --- |
 | Login operator muncul panel "Pasang Rules" | Salin Rules → Publish di Console → Coba Lagi (sekali saja). |
+| GO-LIVE/otomatisasi macet "insufficient permissions" | Rules lama masih terpasang di Console — salin ulang **Rules v3.3** (tombol Salin Rules) lalu Publish. |
 | Juri tidak bisa kirim (bisa pilih) | Rules v3 belum ter-deploy ATAU sesi lama → login ulang tablet. |
 | Juri tidak bisa masuk | Cek juri **aktif**, PIN (bila mode PIN), provider **Anonymous** aktif. |
 | Tablet terkunci "sesi diambil alih" | Memang begitu bila ada perangkat lain login nomor sama. Cabut sesi lama di tab Juri bila perlu. |

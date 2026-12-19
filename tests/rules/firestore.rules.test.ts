@@ -196,6 +196,31 @@ d("firestore.rules (emulator)", () => {
     await assertFails(judgeDb("dev1").doc("events/E1/judges/J2").update({ active: false }));
   });
 
+  it("V3.3: operator boleh mengonfirmasi sesi juri (GO-LIVE/lanjut otomatis) tapi tidak boleh mengganti judgeId/pin", async () => {
+    await seed();
+    await loginJudge("dev1", "J1", "1234");
+    // Juri tidak boleh mengonfirmasi dirinya sendiri (confirmed belum true di sini)
+    await assertFails(judgeDb("dev1").doc("events/E1/judgeSessions/dev1").update({ lastSeen: new Date(), confirmed: true }));
+    // Juri tidak boleh mengubah identitas sesi meski lewat jalur heartbeat
+    await assertFails(judgeDb("dev1").doc("events/E1/judgeSessions/dev1").update({ lastSeen: new Date(), judgeId: "J2" }));
+    // GO-LIVE 1 klik: operator mengonfirmasi sesi yang menunggu
+    await assertSucceeds(adminDb().doc("events/E1/judgeSessions/dev1").update({ confirmed: true }));
+    // Operator tidak boleh mengganti identitas sesi (hanya lastSeen/online/confirmed)
+    await assertFails(adminDb().doc("events/E1/judgeSessions/dev1").update({ judgeId: "J2" }));
+    await assertFails(adminDb().doc("events/E1/judgeSessions/dev1").update({ pin: "0000" }));
+  });
+
+  it("V3.3: tong sampah peserta (participantsTrash) hanya untuk operator — juri & publik diblokir", async () => {
+    await seed();
+    const trashRef = adminDb().doc("events/E1/categories/C1/participantsTrash/101");
+    await assertSucceeds(trashRef.set({ bib: "101", name: "A", deletedBy: "admin1" }));
+    await assertSucceeds(trashRef.get());
+    await loginJudge("dev1", "J1", "1234");
+    await assertFails(judgeDb("dev1").doc("events/E1/categories/C1/participantsTrash/102").set({ bib: "102", name: "B" }));
+    await assertFails(getDoc(judgeDb("dev1").doc("events/E1/categories/C1/participantsTrash/101")));
+    await assertFails(judgeDb("dev1").doc("events/E1/categories/C1/participantsTrash/101").delete());
+  });
+
   it("operator bisa mengatur ronde/peserta; juri tidak", async () => {
     await seed();
     await loginJudge("dev1", "J1", "1234");

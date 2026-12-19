@@ -133,8 +133,11 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/events/$(eid)/judges/$(request.resource.data.judgeId))
           && get(/databases/$(database)/documents/events/$(eid)/judges/$(request.resource.data.judgeId)).data.active == true
           && pinValid(eid, request.resource.data.judgeId, request.resource.data.get('pin', ''));
-        // Heartbeat hanya menyentuh lastSeen & online (juri / operator)
-        allow update: if (isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen', 'online']))
+        // Heartbeat hanya menyentuh lastSeen & online (juri / operator).
+        // V3.3: operator (admin) juga boleh menulis 'confirmed' saja — dipakai GO-LIVE 1 klik
+        // & mesin lanjut otomatis untuk mengonfirmasi sesi juri massal (tanpa menyentuh judgeId/pin).
+        allow update: if isAdmin()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen', 'online', 'confirmed'])
           || (signedIn()
               && request.auth.uid == uid
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen', 'online']));
@@ -172,6 +175,11 @@ service cloud.firestore {
                 && request.resource.data.eliminatedInRoundId is string
                 && roundStatus(eid, cid, request.resource.data.eliminatedInRoundId) == 'closed')
           );
+        }
+
+        // V3.3 Pemulihan peserta: tong sampah peserta terhapus — hanya operator.
+        match /participantsTrash/{bib} {
+          allow read, write: if isAdmin();
         }
 
         match /rounds/{rid} {

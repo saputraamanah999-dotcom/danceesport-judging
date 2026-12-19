@@ -12,7 +12,7 @@ import { collection, getDocs, query } from "firebase/firestore";
 import { getDb, isClient } from "@/lib/firebase";
 import { useEventData } from "@/lib/eventContext";
 import { useLiveQuery } from "@/lib/useLiveQuery";
-import { addParticipant, updateParticipant, deleteParticipant, bulkImportParticipants, parseBulkParticipants, reorderDocs, copyParticipantsFromCategory } from "@/lib/operatorActions";
+import { addParticipant, updateParticipant, deleteParticipant, bulkImportParticipants, parseBulkParticipants, reorderDocs, copyParticipantsFromCategory, restoreParticipantFromTrash, restoreEliminatedParticipant } from "@/lib/operatorActions";
 import { normalizeName } from "@/lib/normalize";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
@@ -41,6 +41,48 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
     eventId && displayCatId && isClient ? query(collection(getDb(), "events", eventId, "categories", displayCatId, "participants")) : null
   );
   const chosenParticipants = chosenParticipantsLQ.data;
+
+  // V3.3 PEMULIHAN: tong sampah peserta kategori terpilih (hasil hapus tak sengaja)
+  const trashLQ = useLiveQuery<ParticipantDoc & { deletedAt?: unknown; deletedBy?: string }>(
+    eventId && displayCatId && isClient
+      ? query(collection(getDb(), "events", eventId, "categories", displayCatId, "participantsTrash"))
+      : null
+  );
+  const trashList = trashLQ.data;
+  const eliminatedList = useMemo(
+    () => [...chosenParticipants].sort((a, b) => a.order - b.order).filter((p) => p.status === "eliminated"),
+    [chosenParticipants]
+  );
+
+  const doRestoreTrash = async (b: string) => {
+    const ok = await modal.confirm({
+      title: `Pulihkan peserta no. ${b}?`,
+      message: "Peserta dikembalikan ke daftar dengan status AKTIF.",
+      confirmLabel: "Pulihkan",
+    });
+    if (!ok) return;
+    try {
+      const name = await restoreParticipantFromTrash(actor, eventId, displayCatId, b);
+      toast("success", `Peserta no. ${b} (${name}) dipulihkan`);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const doRestoreEliminated = async (p: { bib: string; name: string }) => {
+    const ok = await modal.confirm({
+      title: `Aktifkan kembali no. ${p.bib} (${p.name})?`,
+      message: "Status gugur dibatalkan — peserta kembali AKTIF. Perhatian: peserta tidak otomatis masuk daftar lolos ronde yang sudah difinalisasi.",
+      confirmLabel: "Aktifkan Kembali",
+    });
+    if (!ok) return;
+    try {
+      await restoreEliminatedParticipant(actor, eventId, displayCatId, p.bib, p.name);
+      toast("success", `No. ${p.bib} diaktifkan kembali`);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
 
   // Kategori SEJENIS: nama sama (dinormalisasi), dance berbeda — untuk tombol "Terapkan".
   const sameNameSiblings = useMemo(() => {
@@ -167,7 +209,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
       title: `Hapus peserta no. ${b}?`,
       message: hasAnyVotes
         ? "PERINGATAN: kategori ini sudah memiliki ronde berjalan. Penghapusan ditolak bila kategori sudah punya suara juri (gunakan eliminasi untuk menggugurkan)."
-        : "Peserta dihapus permanen.",
+        : "Peserta dipindahkan ke panel Pemulihan — masih bisa dipulihkan bila terhapus tak sengaja.",
       danger: true,
       confirmLabel: "Hapus",
     });
@@ -292,6 +334,55 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
           </div>
           <p className="mt-1.5 text-[11px] font-semibold text-brand-700">
             Satu klik menyalin seluruh peserta kategori itu ke kategori ini — idempoten (no. dada/nama yang sudah ada dilewati). Dance & ronde kategori ini tetap dikelola terpisah.
+          </p>
+        </section>
+      )}
+
+      {/* V3.3: PEMULIHAN PESERTA — pulihkan terhapus & aktifkan kembali yang gugur */}
+      {chosenCat && (trashList.length > 0 || eliminatedList.length > 0) && (
+        <section className="rounded-2xl border border-amber-300 bg-amber-50 p-4 shadow-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-extrabold text-amber-900">♻ Pemulihan Peserta — {chosenCat.name}</h2>
+            <span className="rounded-full bg-white px-3 py-1 text-[11px] font-extrabold text-amber-800">
+              {trashList.length} terhapus · {eliminatedList.length} gugur
+            </span>
+          </div>
+
+          {trashList.length > 0 && (
+            <div className="mt-3">
+              <p className="text-xs font-bold text-amber-800">Terhapus tak sengaja — pulihkan kembali:</p>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {trashList.map((t) => (
+                  <button
+                    key={t.id}
+                    onClick={() => doRestoreTrash(t.bib)}
+                    className="rounded-lg bg-white px-2.5 py-1.5 text-xs font-extrabold text-amber-900 shadow-sm ring-1 ring-amber-300 hover:bg-amber-100"
+                  >
+                    ↩ {t.bib} · {t.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {eliminatedList.length > 0 && (
+            <div className="mt-3">
+              <p className="text-xs font-bold text-amber-800">Peserta gugur — aktifkan kembali (juga untuk hasil gugur otomatis):</p>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {eliminatedList.map((p) => (
+                  <button
+                    key={p.id}
+                    onClick={() => doRestoreEliminated(p)}
+                    className="rounded-lg bg-white px-2.5 py-1.5 text-xs font-extrabold text-slate-700 shadow-sm ring-1 ring-slate-300 hover:bg-slate-100"
+                  >
+                    ♻ {p.bib} · {p.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <p className="mt-2 text-[11px] font-semibold text-amber-700">
+            Data pemulihan tersimpan per kategori. Peserta yang dipulihkan kembali berstatus AKTIF.
           </p>
         </section>
       )}
@@ -424,6 +515,9 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
                       </button>
                       <button onClick={() => doShowHistory(p)} className="rounded-md border border-slate-200 px-2 py-1 text-xs font-bold hover:bg-slate-50">Riwayat</button>
                       <button onClick={() => doEdit(p.bib, p.name)} className="rounded-md border border-slate-200 px-2 py-1 text-xs font-bold hover:bg-slate-50">Edit</button>
+                      {p.status === "eliminated" && (
+                        <button onClick={() => doRestoreEliminated(p)} className="rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-xs font-bold text-amber-800 hover:bg-amber-100">Pulihkan</button>
+                      )}
                       <button onClick={() => doDelete(p.bib)} className="rounded-md border border-red-200 bg-red-50 px-2 py-1 text-xs font-bold text-red-700 hover:bg-red-100">Hapus</button>
                     </div>
                   </td>

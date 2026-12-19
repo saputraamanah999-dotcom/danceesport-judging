@@ -19,6 +19,17 @@ export interface EventDoc {
   description?: string;
   /** Mode PIN juri: true = juri wajib memasukkan PIN saat login; false = PIN opsional/matikan. */
   pinRequired?: boolean;
+  /**
+   * V3.3 Otomatisasi ronde (VISIBLE di tab Ronde & Eliminasi):
+   * - autoEliminate: saat ronde closed & semua suara lengkap, eliminasi dieksekusi otomatis
+   *   (peserta di bawah kuota — termasuk yang tanpa nilai — langsung ditandai GUGUR).
+   * - autoAdvance: saat semua juri selesai mengirim, ronde otomatis ditutup, diolah,
+   *   ronde berikutnya dibuat & langsung GO-LIVE (tablet juri otomatis pindah ronde).
+   */
+  autoEliminate?: boolean;
+  autoAdvance?: boolean;
+  /** Keputusan seri di garis kuota untuk mode otomatis: "all" = loloskan semua yang seri. */
+  autoTieResolution?: "all" | "eliminate";
   createdAt?: Timestamp;
 }
 

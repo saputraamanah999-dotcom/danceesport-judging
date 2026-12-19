@@ -26,6 +26,7 @@ import ResultsTab from "./ResultsTab";
 import AuditTab from "./AuditTab";
 import SettingsTab from "./SettingsTab";
 import DebugTab from "./DebugTab";
+import AutomationRunner from "./AutomationRunner";
 
 const TABS = [
   { id: "sesi", label: "Sesi" },
@@ -175,6 +176,8 @@ export default function OperatorDashboard({ email }: { email: string }) {
           <div className="rounded-2xl bg-white p-6 text-center text-sm text-slate-500">Pilih event di header.</div>
         ) : (
           <EventProvider eventId={current.id} scope="operator">
+            {/* V3.3: mesin gugur otomatis + lanjutkan otomatis (berjalan selama halaman terbuka) */}
+            <AutomationRunner actor={email} />
             {tab === "sesi" && (
               <EventsTab
                 actor={email}
