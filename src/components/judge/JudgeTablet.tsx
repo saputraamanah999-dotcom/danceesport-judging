@@ -88,7 +88,11 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
   const roundId = activeRound?.id ?? null;
   const isFinal = activeRound?.type === "Final";
   const quota = activeRound?.quota ?? 0;
-  const sortedParts = useMemo(() => [...participants].sort((a, b) => a.order - b.order), [participants]);
+  // Hanya peserta AKTIF yang dinilai (yang gugur disembunyikan — sama dengan perhitungan operator)
+  const sortedParts = useMemo(
+    () => participants.filter((p) => p.status === "active").sort((a, b) => a.order - b.order),
+    [participants]
+  );
   const vote = votes.find((v) => v.dance === dance);
   const locked = !!vote?.locked;
   const remoteDraft = drafts.find((d) => d.id === `${judgeId}_${dance}`);
@@ -212,20 +216,35 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     persist({ recall: [...next], ranking });
   };
 
+  // ---- V3.3.1: BABAK FINAL = PEMILIHAN PERINGKAT LANGSUNG ----
+  // Ketuk peserta -> lembar pilih peringkat dengan tombol 1..N (N = jumlah peserta
+  // aktif). Peringkat yang sudah dipakai peserta lain dinonaktifkan (tampak milik
+  // siapa), peringkat milik peserta ini disorot, bisa dihapus lewat tombol khusus.
+  const [rankPickerBib, setRankPickerBib] = useState<string | null>(null);
+
   const tapRank = (bib: string) => {
     if (locked || needConfirm || takenOver || notMyCategory) return;
+    setRankPickerBib(bib);
+  };
+
+  const assignRank = (bib: string, r: number) => {
+    if (locked || needConfirm || takenOver || notMyCategory) return;
     const next = { ...ranking };
-    if (next[bib]) {
-      delete next[bib];
-    } else {
-      const used = new Set(Object.values(next));
-      let r = 1;
-      while (used.has(r)) r += 1;
-      next[bib] = r;
-    }
+    next[bib] = r;
     setRanking(next);
     dirtyRef.current = true;
     persist({ recall: [...recall], ranking: next });
+    setRankPickerBib(null);
+  };
+
+  const removeRank = (bib: string) => {
+    if (locked || needConfirm || takenOver || notMyCategory) return;
+    const next = { ...ranking };
+    delete next[bib];
+    setRanking(next);
+    dirtyRef.current = true;
+    persist({ recall: [...recall], ranking: next });
+    setRankPickerBib(null);
   };
 
   const clearDance = async () => {
@@ -400,12 +419,77 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
             Belum ada peserta aktif pada kategori ini.
           </div>
         )}
-        {!isFinal && (
+        {isFinal ? (
+          <p className="mt-3 text-center text-xs text-slate-500">
+            <b>Penilaian akhir pakai PERINGKAT</b>: ketuk peserta → pilih tombol peringkat <b>1, 2, 3, … {sortedParts.length}</b>. Setiap peserta wajib punya satu peringkat sebelum Kirim.
+          </p>
+        ) : (
           <p className="mt-3 text-center text-xs text-slate-500">
             Ketuk peserta untuk me-recall. Batas pilihan: <b>{quota}</b> peserta (kuota ronde).
           </p>
         )}
       </main>
+
+      {/* V3.3.1: Lembar pemilih peringkat (babak Final) */}
+      {(() => {
+        const target = rankPickerBib ? sortedParts.find((p) => p.bib === rankPickerBib) : null;
+        if (!target) return null;
+        const mine = ranking[target.bib];
+        const ranks = Array.from({ length: sortedParts.length }, (_, i) => i + 1);
+        return (
+          <div className="fixed inset-0 z-40 flex items-end justify-center bg-slate-900/60" onClick={() => setRankPickerBib(null)}>
+            <div
+              className="w-full max-w-3xl rounded-t-3xl border-t-4 border-brand-600 bg-white p-4 pb-8 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-lg font-extrabold text-slate-900">
+                    Pilih Peringkat — No. <span className="text-brand-700">{target.bib}</span>
+                  </div>
+                  <div className="text-xs font-semibold text-slate-500">{target.name} · ketuk salah satu nomor peringkat</div>
+                </div>
+                <button onClick={() => setRankPickerBib(null)} className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-bold text-slate-600">
+                  Tutup
+                </button>
+              </div>
+              <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-6">
+                {ranks.map((r) => {
+                  const owner = Object.entries(ranking).find(([, rr]) => rr === r);
+                  const isMine = mine === r;
+                  const taken = !!owner && !isMine;
+                  return (
+                    <button
+                      key={r}
+                      onClick={() => assignRank(target.bib, r)}
+                      disabled={taken}
+                      className={`flex min-h-[72px] flex-col items-center justify-center rounded-2xl border-[2.5px] text-xl font-extrabold transition active:scale-95 ${
+                        isMine
+                          ? "border-emerald-500 bg-emerald-500 text-white shadow-md"
+                          : taken
+                            ? "border-slate-200 bg-slate-100 text-slate-400"
+                            : "border-brand-300 bg-white text-brand-700 hover:bg-brand-50"
+                      }`}
+                    >
+                      {r}
+                      {isMine && <span className="text-[10px] font-bold uppercase">peringkat ini</span>}
+                      {taken && <span className="text-[10px] font-bold">dipakai no. {owner![0]}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+              {typeof mine === "number" && (
+                <button
+                  onClick={() => removeRank(target.bib)}
+                  className="mt-3 w-full rounded-xl border border-amber-300 bg-amber-50 py-3 text-sm font-extrabold text-amber-800"
+                >
+                  Hapus Peringkat {mine} dari No. {target.bib}
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Dock bawah */}
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur">

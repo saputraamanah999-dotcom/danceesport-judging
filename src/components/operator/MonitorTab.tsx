@@ -10,7 +10,11 @@ export default function MonitorTab() {
 
   const dances = activeCategory?.dances ?? [];
   const sortedJudges = useMemo(() => [...judges].sort((a, b) => a.order - b.order), [judges]);
-  const sortedParts = useMemo(() => [...participants].sort((a, b) => a.order - b.order), [participants]);
+  // Hanya peserta AKTIF yang dipantau/dihitung (sama dengan tablet juri & hasil)
+  const sortedParts = useMemo(
+    () => participants.filter((p) => p.status === "active").sort((a, b) => a.order - b.order),
+    [participants]
+  );
 
   // V3.3: status otomatisasi & progres menuju lanjut otomatis
   const autoState = useMemo(() => {
