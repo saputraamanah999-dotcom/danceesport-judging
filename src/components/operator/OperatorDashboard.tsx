@@ -4,17 +4,15 @@
  * Dashboard operator: pilih/buat event, lalu tab kerja.
  * Semua tab membaca data realtime dari EventProvider (onSnapshot per collection).
  */
-import { useEffect, useMemo, useState } from "react";
-import { collection, orderBy, query } from "firebase/firestore";
+import { useEffect, useState } from "react";
 import Link from "next/link";
-import { getAuthClient, getDb, isClient } from "@/lib/firebase";
-import { useLiveQuery } from "@/lib/useLiveQuery";
+import { sb, sbErrorText, mapEvent, isClient } from "@/lib/supabase";
 import { EventProvider } from "@/lib/eventContext";
-import { createEvent, deleteEventFull, updateEvent } from "@/lib/operatorActions";
+import { createEvent, deleteEventFull } from "@/lib/operatorActions";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
-import { SyncChip } from "@/components/SyncChip";
-import type { EventDoc } from "@/lib/types";
+import { friendlyError } from "@/lib/errors";
+import type { EventDoc, WithId } from "@/lib/types";
 
 import EventsTab from "./EventsTab";
 import JudgesTab from "./JudgesTab";
@@ -23,7 +21,6 @@ import ParticipantsTab from "./ParticipantsTab";
 import RoundsTab from "./RoundsTab";
 import MonitorTab from "./MonitorTab";
 import ResultsTab from "./ResultsTab";
-import AuditTab from "./AuditTab";
 import SettingsTab from "./SettingsTab";
 import DebugTab from "./DebugTab";
 import AutomationRunner from "./AutomationRunner";
@@ -36,27 +33,46 @@ const TABS = [
   { id: "ronde", label: "Ronde & Eliminasi" },
   { id: "monitor", label: "Monitor" },
   { id: "hasil", label: "Hasil & Rekap" },
-  { id: "audit", label: "Audit" },
   { id: "pengaturan", label: "Pengaturan" },
   { id: "debug", label: "Debug" },
 ] as const;
 
 type TabId = (typeof TABS)[number]["id"];
 
+/** Hook kecil: daftar event realtime (postgres_changes) untuk pemilih event di header. */
+function useLiveEvents(): { events: WithId<EventDoc>[]; error: string | null; refresh: () => void } {
+  const [events, setEvents] = useState<WithId<EventDoc>[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const refresh = () => setTick((t) => t + 1);
+  useEffect(() => {
+    const client = sb();
+    let alive = true;
+    const fetchAll = async () => {
+      const { data, error } = await client.from("events").select("*").order("created_at", { ascending: false });
+      if (!alive) return;
+      if (error) setError(sbErrorText(error));
+      else { setError(null); setEvents((data ?? []).map(mapEvent) as WithId<EventDoc>[]); }
+    };
+    void fetchAll();
+    const ch = client.channel("db:events-list")
+      .on("postgres_changes" as const, { event: "*" as const, schema: "public", table: "events" }, () => void fetchAll())
+      .subscribe();
+    return () => { alive = false; void client.removeChannel(ch); };
+  }, [tick]);
+  return { events: events.filter((e) => !e.id.startsWith("__")), error, refresh };
+}
+
 export default function OperatorDashboard({ email }: { email: string }) {
-  const eventsQ = useMemo(
-    () => (isClient ? query(collection(getDb(), "events"), orderBy("createdAt", "desc")) : null),
-    []
-  );
-  const eventsLQ = useLiveQuery<EventDoc>(eventsQ);
-  const events = eventsLQ.data.filter((e) => !e.id.startsWith("__"));
+  const { events: list, error: eventsError, refresh: refreshEvents } = useLiveEvents();
+  const events = list;
 
   const [eventId, setEventId] = useState<string>("");
   const [tab, setTab] = useState<TabId>("sesi");
   const modal = useModal();
   const toast = useToast();
 
-  // Pilih event tersimpan (pointer navigasi saja; sumber data tetap Firestore)
+  // Pilih event tersimpan (pointer navigasi saja; sumber data tetap Supabase)
   useEffect(() => {
     if (!isClient) return;
     const saved = localStorage.getItem("dej.operator.event");
@@ -81,7 +97,7 @@ export default function OperatorDashboard({ email }: { email: string }) {
       toast("success", "Event dibuat — atur info & juri di tab Sesi, kategori di tab Kategori");
       setTab("sesi");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -103,7 +119,7 @@ export default function OperatorDashboard({ email }: { email: string }) {
       selectEvent("");
       toast("success", "Event dihapus");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -136,14 +152,20 @@ export default function OperatorDashboard({ email }: { email: string }) {
               </select>
             )}
             <button
+              onClick={refreshEvents}
+              title="Muat ulang daftar event"
+              className="rounded-lg bg-white/10 px-3 py-1.5 text-xs font-bold text-white hover:bg-white/20"
+            >
+              ⟳
+            </button>
+            <button
               onClick={doCreateEvent}
               className="rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-bold hover:bg-brand-500"
             >
               + Event
             </button>
-            <SyncChip />
             <button
-              onClick={() => getAuthClient().signOut()}
+              onClick={() => void sb().auth.signOut()}
               className="rounded-lg border border-white/25 px-3 py-1.5 text-xs font-bold text-white hover:bg-white/10"
             >
               Keluar
@@ -167,6 +189,11 @@ export default function OperatorDashboard({ email }: { email: string }) {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-5">
+        {eventsError && (
+          <div className="mb-4 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm font-bold text-red-800">
+            {eventsError} <button onClick={() => window.location.reload()} className="ml-2 rounded bg-red-100 px-2 py-1 text-xs">Muat Ulang</button>
+          </div>
+        )}
         {events.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center">
             <p className="text-lg font-extrabold text-slate-700">Belum ada event</p>
@@ -192,7 +219,6 @@ export default function OperatorDashboard({ email }: { email: string }) {
             {tab === "ronde" && <RoundsTab actor={email} />}
             {tab === "monitor" && <MonitorTab />}
             {tab === "hasil" && <ResultsTab actor={email} />}
-            {tab === "audit" && <AuditTab />}
             {tab === "pengaturan" && <SettingsTab actor={email} eventId={current.id} />}
             {tab === "debug" && <DebugTab actor={email} eventId={current.id} />}
           </EventProvider>

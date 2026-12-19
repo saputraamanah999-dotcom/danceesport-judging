@@ -1,9 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { collection, getDocs, limit, query } from "firebase/firestore";
-import { getDb, isClient } from "@/lib/firebase";
-import { useLiveQuery } from "@/lib/useLiveQuery";
+import { sb, sbErrorText, mapVote, mapPublished, isClient } from "@/lib/supabase";
 import { useEventData } from "@/lib/eventContext";
 import { computeRecallResults, computeRule10, computeRule11, pointsForPlace } from "@/lib/scoring";
 import { unlockVote, resetJudgeVotes, editJudgeVote, publishResults, unpublishResults, setActiveRound } from "@/lib/operatorActions";
@@ -16,7 +14,7 @@ import { friendlyError } from "@/lib/errors";
 import type { EventDoc, PublishedDoc, RoundDoc, VoteDoc, CategoryDoc, WithId } from "@/lib/types";
 
 export default function ResultsTab({ actor }: { actor: string }) {
-  const { eventId, event, categories, rounds, judges, participants, activeCategory, activeRound } = useEventData();
+  const { eventId, event, categories, rounds, judges, participants, activeCategory, activeRound, bump } = useEventData();
   const modal = useModal();
   const toast = useToast();
 
@@ -34,16 +32,24 @@ export default function ResultsTab({ actor }: { actor: string }) {
   const round = rounds.find((r) => r.id === selRound) ?? null;
   const dances = cat?.dances ?? [];
 
-  // Listener khusus untuk ronde yang dipilih (bukan hanya ronde aktif)
-  const votesQ = useMemo(
-    () =>
-      eventId && selCat && selRound && isClient
-        ? collection(getDb(), "events", eventId, "categories", selCat, "rounds", selRound, "votes")
-        : null,
-    [eventId, selCat, selRound]
-  );
-  const votesLQ = useLiveQuery<VoteDoc>(votesQ);
-  const votes = votesLQ.data;
+  // Suara ronde yang DIPILIH (bukan hanya ronde aktif): fetch lokal + realtime via bump
+  const [votes, setVotes] = useState<WithId<VoteDoc>[]>([]);
+  useEffect(() => {
+    if (!eventId || !selCat || !selRound || !isClient) {
+      setVotes([]);
+      return;
+    }
+    const db = sb();
+    let alive = true;
+    const fetchVotes = async () => {
+      const { data, error } = await db.from("votes").select("*").eq("category_id", selCat).eq("round_id", selRound);
+      if (!alive) return;
+      if (error) { console.warn(sbErrorText(error)); return; }
+      setVotes(((data ?? []) as Record<string, unknown>[]).map(mapVote));
+    };
+    void fetchVotes();
+    return () => { alive = false; };
+  }, [eventId, selCat, selRound, bump.votes ?? 0]);
 
   const participantName = (bib: string) => participants.find((p) => p.bib === bib)?.name ?? bib;
 
@@ -289,7 +295,7 @@ export default function ResultsTab({ actor }: { actor: string }) {
           <button onClick={doPrintResults} disabled={!round} className="rounded-lg bg-slate-800 px-3 py-2 text-xs font-extrabold text-white hover:bg-slate-700 disabled:opacity-40">Cetak Hasil (A4/PDF)</button>
           <button onClick={doPrintJudgeRecap} disabled={!round} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50 disabled:opacity-40">Cetak Rekap Juri</button>
           <button onClick={doPrintParticipants} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50">Cetak Daftar Peserta</button>
-          <button onClick={doPublish} disabled={!round || votesLQ.loading} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40">Publikasi</button>
+          <button onClick={doPublish} disabled={!round} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40">Publikasi</button>
           <button
             onClick={() => copyToClipboard(liveLink).then((ok) => toast(ok ? "success" : "warn", ok ? "Tautan layar publik disalin" : "Tidak bisa menyalin otomatis"))}
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50"
@@ -397,14 +403,23 @@ export default function ResultsTab({ actor }: { actor: string }) {
 // ---------------------------------------------------------------------------
 
 function PublishedList({ actor }: { actor: string }) {
-  const { eventId } = useEventData();
+  const { eventId, bump } = useEventData();
   const toast = useToast();
   const modal = useModal();
-  const pubQ = useMemo(() => (eventId && isClient ? collection(getDb(), "events", eventId, "published") : null), [eventId]);
-  const pubLQ = useLiveQuery<PublishedDoc>(pubQ);
-  const pubs = [...pubLQ.data].sort(
-    (a, b) => (a.categoryName ?? "").localeCompare(b.categoryName ?? "") || (a.roundType ?? "").localeCompare(b.roundType ?? "")
-  );
+  const [pubs, setPubs] = useState<WithId<PublishedDoc>[]>([]);
+  useEffect(() => {
+    if (!eventId || !isClient) return;
+    const db = sb();
+    let alive = true;
+    const fetchPubs = async () => {
+      const { data, error } = await db.from("published").select("*").eq("event_id", eventId);
+      if (!alive) return;
+      if (error) { console.warn(sbErrorText(error)); return; }
+      setPubs(((data ?? []) as Record<string, unknown>[]).map(mapPublished));
+    };
+    void fetchPubs();
+    return () => { alive = false; };
+  }, [eventId, bump.published ?? 0]);
 
   const doUnpublish = async (p: WithId<PublishedDoc>) => {
     const ok = await modal.confirm({
@@ -448,11 +463,22 @@ function PublishedList({ actor }: { actor: string }) {
 // ---------------------------------------------------------------------------
 
 function MergedResults({ actor }: { actor: string }) {
-  const { eventId, event } = useEventData();
+  const { eventId, event, bump } = useEventData();
   const toast = useToast();
-  const pubQ = useMemo(() => (eventId && isClient ? collection(getDb(), "events", eventId, "published") : null), [eventId]);
-  const pubLQ = useLiveQuery<PublishedDoc>(pubQ);
-  const published = pubLQ.data;
+  const [published, setPublished] = useState<WithId<PublishedDoc>[]>([]);
+  useEffect(() => {
+    if (!eventId || !isClient) return;
+    const db = sb();
+    let alive = true;
+    const fetchPubs = async () => {
+      const { data, error } = await db.from("published").select("*").eq("event_id", eventId);
+      if (!alive) return;
+      if (error) { console.warn(sbErrorText(error)); return; }
+      setPublished(((data ?? []) as Record<string, unknown>[]).map(mapPublished));
+    };
+    void fetchPubs();
+    return () => { alive = false; };
+  }, [eventId, bump.published ?? 0]);
 
   const groups = useMemo(() => {
     const byKey = new Map<string, WithId<PublishedDoc>[]>();

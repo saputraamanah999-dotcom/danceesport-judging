@@ -1,29 +1,21 @@
 /**
- * Aksi juri: login DUA LANGKAH sesuai spesifikasi V2 bagian B.2 & G:
+ * Aksi juri — Supabase v4.0 (pengganti Firebase).
+ * Login DUA LANGKAH (spesifikasi V2 B.2 & G):
  *   1) cari event berdasarkan KODE LOMBA -> tampilkan daftar nomor juri (tombol),
  *   2) juri pilih nomor juri -> (PIN bila diaktifkan operator) -> MASUK.
- * Tidak ada registrasi akun juri; identitas sesi = Firebase Anonymous Auth + slot sesi
- * (judgeSlots/{judgeId}) sehingga satu nomor juri hanya aktif pada satu perangkat —
- * pengambilalihan sesi yang aman, perangkat lama otomatis terkunci.
+ * Identitas sesi = Supabase Anonymous Auth + judge_sessions/{uid} + judge_slots
+ * sehingga satu nomor juri hanya aktif pada satu perangkat (pengambilalihan aman).
  * Heartbeat, autosave draft (debounce di UI), cadangan IndexedDB, kirim suara (locked).
  */
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-} from "firebase/firestore";
-import { signInAnonymously } from "firebase/auth";
-import { getAuthClient, getDb } from "./firebase";
+import { sb, sbErrorText } from "./supabase";
+import type { User } from "@supabase/supabase-js";
 import type { JudgeDoc, WithId } from "./types";
+
+function err(msg: string): never { throw new Error(msg); }
+
+function throwIfErr(e: { message?: string } | null) {
+  if (e) throw new Error(sbErrorText(e));
+}
 
 export interface JudgeLoginResult {
   eventId: string;
@@ -39,129 +31,92 @@ export interface JudgePick {
   active: boolean;
 }
 
+/** Masuk anonim (harus diaktifkan di Supabase Auth). */
+export async function ensureAnonAuth(): Promise<string> {
+  const auth = sb().auth;
+  const { data } = await auth.getUser();
+  if (data.user) return data.user.id;
+  const { error } = await auth.signInAnonymously();
+  if (error) {
+    if (/Anonymous sign-ins are disabled|anonymous/i.test(error.message)) {
+      throw new Error("Anonymous sign-in belum aktif. Aktifkan di Dashboard Supabase → Authentication → Sign In / Up → Anonymous sign-ins: ON.");
+    }
+    throw new Error(error.message);
+  }
+  const { data: after } = await auth.getUser();
+  if (!after?.user) throw new Error("Gagal masuk anonim — coba lagi");
+  return after.user.id;
+}
+
+/** Listener sesi auth (pengganti onAuthStateChanged Firebase). */
+export function onAuth(cb: (u: User | null) => void): () => void {
+  const { data } = sb().auth.onAuthStateChange((_e, session) => cb(session?.user ?? null));
+  return () => data.subscription.unsubscribe();
+}
+
 /**
  * LANGKAH 1 — cari event berdasarkan kode lomba.
- * Anonymous auth dilakukan di sini agar rules mengizinkan baca daftar juri.
  * Mengembalikan info event + daftar nomor juri yang dibuat operator (urut nomor).
  */
 export async function lookupEventByCode(
   code: string
 ): Promise<{ eventId: string; eventName: string; pinRequired: boolean; judges: JudgePick[] }> {
-  const db = getDb();
-  const auth = getAuthClient();
-  if (!auth.currentUser) {
-    await signInAnonymously(auth);
-  }
+  await ensureAnonAuth();
+  const db = sb();
   const clean = code.trim().toUpperCase();
-  if (!clean) throw new Error("Masukkan kode lomba terlebih dahulu");
-  const evSnap = await getDocs(query(collection(db, "events"), where("code", "==", clean), limit(1)));
-  if (evSnap.empty) throw new Error(`Kode lomba "${clean}" tidak ditemukan`);
-  const evDoc = evSnap.docs[0];
-  const ev = evDoc.data() as { name?: string; pinRequired?: boolean };
-  const jSnap = await getDocs(query(collection(db, "events", evDoc.id, "judges"), orderBy("order")));
-  const judges: JudgePick[] = jSnap.docs.map((d) => {
-    const j = d.data() as JudgeDoc;
-    return { id: d.id, order: j.order, name: j.name, active: j.active !== false };
-  });
-  return {
-    eventId: evDoc.id,
-    eventName: ev.name ?? clean,
-    pinRequired: ev.pinRequired === true,
-    judges,
-  };
+  if (!clean) err("Masukkan kode lomba terlebih dahulu");
+  const { data: evRows, error: evErr } = await db.from("events").select("id, name, pin_required").eq("code", clean).limit(1);
+  throwIfErr(evErr);
+  const ev = (evRows?.[0] ?? null) as { id: string; name: string; pin_required: boolean } | null;
+  if (!ev) throw new Error(`Kode lomba "${clean}" tidak ditemukan`);
+  const { data: jRows, error: jErr } = await db.from("judges").select("id, ord, name, active").eq("event_id", ev.id).order("ord");
+  throwIfErr(jErr);
+  const judges: JudgePick[] = ((jRows ?? []) as { id: string; ord: number; name: string; active: boolean }[]).map((j) => ({
+    id: j.id,
+    order: j.ord,
+    name: j.name,
+    active: j.active !== false,
+  }));
+  return { eventId: ev.id, eventName: ev.name ?? clean, pinRequired: ev.pin_required === true, judges };
 }
 
 /**
  * LANGKAH 2 — masuk sebagai juri terpilih.
- * PIN dikosongkan bila event memakai mode tanpa PIN (operator mengatur).
- * Setelah validasi, slot sesi diambil alih oleh perangkat ini (judgeSlots/{judgeId}).
+ * PIN dikosongkan bila event memakai mode tanpa PIN. Validasi + pembuatan sesi
+ * + pengambilalihan slot dilakukan server lewat RPC judge_login.
  */
 export async function loginJudge(input: { eventId: string; judgeId: string; judgeOrder: number; pin: string }): Promise<JudgeLoginResult> {
-  const db = getDb();
-  const auth = getAuthClient();
-  if (!auth.currentUser) {
-    await signInAnonymously(auth);
-  }
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error("Gagal masuk anonim - coba lagi");
-
-  const evSnap = await getDoc(doc(db, "events", input.eventId));
-  if (!evSnap.exists()) throw new Error("Event tidak ditemukan");
-  const eventName = (evSnap.data() as { name?: string }).name ?? "";
-
-  const judgeRef = doc(db, "events", input.eventId, "judges", input.judgeId);
-  const judgeSnap = await getDoc(judgeRef);
-  if (!judgeSnap.exists()) throw new Error(`Juri nomor ${input.judgeOrder} tidak ditemukan pada lomba ini`);
-  const judgeData = judgeSnap.data() as { name?: string; active?: boolean };
-  if (judgeData.active === false) throw new Error(`Juri nomor ${input.judgeOrder} sedang dinonaktifkan operator`);
-
-  // V3.1 auto-konfirmasi: bila ronde aktif sedang OPEN, juri yang baru masuk langsung
-  // bisa menilai — operator tidak perlu mengonfirmasi ulang per perangkat di tengah lomba.
-  const evData = (evSnap.data() ?? {}) as { activeCategoryId?: string | null; activeRoundId?: string | null };
-  let roundOpenNow = false;
-  if (evData.activeCategoryId && evData.activeRoundId) {
-    const rSnap = await getDoc(doc(db, "events", input.eventId, "categories", evData.activeCategoryId, "rounds", evData.activeRoundId));
-    roundOpenNow = (rSnap.data() as { status?: string } | undefined)?.status === "open";
-  }
-
-  try {
-    await setDoc(doc(db, "events", input.eventId, "judgeSessions", uid), {
-      judgeId: judgeRef.id,
-      ...(input.pin ? { pin: input.pin.trim() } : {}),
-      confirmed: roundOpenNow,
-      createdAt: serverTimestamp(),
-    });
-  } catch {
-    throw new Error(
-      input.pin
-        ? "PIN salah atau juri tidak aktif. Periksa PIN dari operator."
-        : "Tidak bisa masuk: juri tidak aktif atau rules belum terpasang."
-    );
-  }
-
-  // Slot sesi: perangkat ini mengambil alih nomor juri (perangkat lama terkunci otomatis).
-  await setDoc(
-    doc(db, "events", input.eventId, "judgeSlots", judgeRef.id),
-    { uid, at: serverTimestamp() },
-    { merge: true }
-  );
-
-  // Tandai juri online saat login (heartbeat lanjutan hanya menyentuh sesi)
-  updateDoc(judgeRef, { online: true, lastSeen: serverTimestamp() }).catch(() => undefined);
-
+  await ensureAnonAuth();
+  const { data, error } = await sb().rpc("judge_login", {
+    p_event_id: input.eventId,
+    p_judge_id: input.judgeId,
+    p_pin: input.pin ?? "",
+  });
+  throwIfErr(error);
+  const res = (data ?? {}) as { event_name?: string; judge_name?: string };
   return {
     eventId: input.eventId,
-    eventName,
-    judgeId: judgeRef.id,
-    judgeName: judgeData.name ?? `Juri ${input.judgeOrder}`,
+    eventName: res.event_name ?? "",
+    judgeId: input.judgeId,
+    judgeName: res.judge_name ?? `Juri ${input.judgeOrder}`,
   };
 }
 
 export async function heartbeat(eventId: string): Promise<void> {
-  const auth = getAuthClient();
-  const uid = auth.currentUser?.uid;
-  if (!uid) return;
   try {
-    await updateDoc(doc(getDb(), "events", eventId, "judgeSessions", uid), {
-      lastSeen: serverTimestamp(),
-      online: true,
-    });
+    await sb().from("judge_sessions").update({ last_seen: new Date().toISOString() }).eq("event_id", eventId);
   } catch {
-    // offline: akan terkirim saat kembali (persistent cache)
+    // offline: akan terkirim saat kembali
   }
 }
 
 export async function endSession(eventId: string): Promise<void> {
-  const auth = getAuthClient();
-  const uid = auth.currentUser?.uid;
-  if (uid) {
-    await deleteDoc(doc(getDb(), "events", eventId, "judgeSessions", uid)).catch(() => undefined);
-  }
-  await auth.signOut().catch(() => undefined);
+  try { await sb().rpc("judge_logout"); } catch { /* abaikan */ }
+  await sb().auth.signOut().catch(() => undefined);
 }
 
 // ---------------------------------------------------------------------------
-// Autosave draft + cadangan IndexedDB
+// Autosave draft + kirim suara
 // ---------------------------------------------------------------------------
 
 export interface DraftData {
@@ -170,21 +125,42 @@ export interface DraftData {
 }
 
 export async function saveDraft(eventId: string, catId: string, roundId: string, judgeId: string, dance: string, data: DraftData): Promise<void> {
-  await setDoc(
-    doc(getDb(), "events", eventId, "categories", catId, "rounds", roundId, "drafts", `${judgeId}_${dance}`),
-    { judgeId, dance, recall: data.recall, ranking: data.ranking, updatedAt: serverTimestamp() },
-    { merge: true }
+  const { error } = await sb().from("drafts").upsert(
+    {
+      event_id: eventId,
+      category_id: catId,
+      round_id: roundId,
+      judge_id: judgeId,
+      dance,
+      recall: data.recall,
+      ranking: data.ranking,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "round_id,judge_id,dance" }
   );
+  throwIfErr(error);
 }
 
 export async function submitVote(eventId: string, catId: string, roundId: string, judgeId: string, dance: string, data: DraftData): Promise<void> {
-  await setDoc(
-    doc(getDb(), "events", eventId, "categories", catId, "rounds", roundId, "votes", `${judgeId}_${dance}`),
-    { judgeId, dance, recall: data.recall, ranking: data.ranking, submittedAt: serverTimestamp(), locked: true }
+  const { error } = await sb().from("votes").upsert(
+    {
+      event_id: eventId,
+      category_id: catId,
+      round_id: roundId,
+      judge_id: judgeId,
+      dance,
+      recall: data.recall,
+      ranking: data.ranking,
+      submitted_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      locked: true,
+    },
+    { onConflict: "round_id,judge_id,dance" }
   );
+  throwIfErr(error);
 }
 
-// ---------------- IndexedDB backup ----------------
+// ---------------- IndexedDB backup (cadangan offline per perangkat) ----------------
 
 const DB_NAME = "dej-offline";
 const STORE = "drafts";
@@ -216,7 +192,7 @@ export async function backupDraft(eventId: string, roundId: string, judgeId: str
     });
     db.close();
   } catch {
-    // IndexedDB tak tersedia - autosave Firestore tetap jalan
+    // IndexedDB tak tersedia - autosave Supabase tetap jalan
   }
 }
 

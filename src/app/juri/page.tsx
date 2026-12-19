@@ -1,25 +1,22 @@
 "use client";
 
 /**
- * Masuk juri DUA LANGKAH (spesifikasi V2 B.2):
+ * Masuk juri DUA LANGKAH (spesifikasi V2 B.2) — Supabase v4.0:
  *   1) Juri memasukkan KODE LOMBA.
  *   2) Sistem menampilkan tombol nomor juri yang dibuat operator -> juri pilih -> MASUK.
  * PIN hanya diminta bila operator mengaktifkan PIN untuk event ini (PIN opsional).
  * Sesi bertahan setelah refresh; pointer navigasi disimpan di localStorage
- * (sumber data tetap Firestore: sesi diverifikasi ulang tiap kali halaman dibuka).
+ * (sumber data tetap Supabase: sesi diverifikasi ulang tiap kali halaman dibuka).
  */
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { onAuthStateChanged, type User } from "firebase/auth";
-import { doc, getDoc } from "firebase/firestore";
-import { getAuthClient, getDb, isClient } from "@/lib/firebase";
-import { loginJudge, lookupEventByCode, type JudgePick } from "@/lib/judgeActions";
+import { isClient, sb, sbErrorText } from "@/lib/supabase";
+import { loginJudge, lookupEventByCode, onAuth, type JudgePick } from "@/lib/judgeActions";
 import JudgeTablet from "@/components/judge/JudgeTablet";
-import { SyncChip } from "@/components/SyncChip";
 
 export default function JuriPage() {
   const [phase, setPhase] = useState<"loading" | "login" | "tablet">("loading");
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<{ id: string } | null>(null);
   const [pointer, setPointer] = useState<{ eventId: string; judgeId: string; judgeName: string } | null>(null);
 
   // Login dua langkah
@@ -30,7 +27,7 @@ export default function JuriPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Pulihkan sesi: pointer + verifikasi dokumen sesi di Firestore
+  // Pulihkan sesi: pointer + verifikasi dokumen sesi di Supabase
   useEffect(() => {
     if (!isClient) return;
     try {
@@ -39,8 +36,8 @@ export default function JuriPage() {
     } catch {
       localStorage.removeItem("dej.juri.pointer");
     }
-    const unsub = onAuthStateChanged(getAuthClient(), async (u) => {
-      setUser(u);
+    const unsub = onAuth(async (u) => {
+      setUser(u ? { id: u.id } : null);
       if (!u) {
         setPhase("login");
         return;
@@ -49,19 +46,17 @@ export default function JuriPage() {
         const raw2 = localStorage.getItem("dej.juri.pointer");
         if (raw2) {
           const p = JSON.parse(raw2) as { eventId: string; judgeId: string; judgeName: string };
-          const sess = await getDoc(doc(getDb(), "events", p.eventId, "judgeSessions", u.uid));
-          if (sess.exists()) {
+          const { data, error } = await sb().from("judge_sessions").select("uid").eq("uid", u.id).eq("event_id", p.eventId).limit(1);
+          if (error) throw error;
+          if (data && data.length > 0) {
             setPointer(p);
             setPhase("tablet");
             return;
           }
         }
       } catch (e) {
-        // Gagal MEMBACA sesi (bukan sesi hilang): kuota Firebase habis / jaringan.
-        // Jangan langsung disuruh login ulang — tampilkan sebabnya yang jelas.
-        setError(
-          `Sesi Anda ada tetapi data tidak bisa dibaca: ${(e as Error).message}. Coba lagi beberapa menit (atau muat ulang halaman ini).`
-        );
+        // Gagal MEMBACA sesi (bukan sesi hilang): jangan langsung disuruh login ulang.
+        setError(`Sesi Anda ada tetapi data tidak bisa dibaca: ${sbErrorText(e as { message?: string })} Coba lagi beberapa menit atau muat ulang halaman.`);
         setPhase("login");
         return;
       }
@@ -132,7 +127,7 @@ export default function JuriPage() {
         <Link href="/" className="text-sm font-bold text-emerald-100 hover:text-white">
           ← Beranda
         </Link>
-        <SyncChip />
+        <span className="rounded-full bg-white/10 px-3 py-1.5 text-xs font-bold text-white ring-1 ring-white/20">Supabase Realtime</span>
       </header>
 
       <div className="mx-auto mt-6 w-full max-w-md px-4 pb-16">

@@ -1,34 +1,21 @@
 /**
- * Semua aksi operator (mutations Firestore kecil & spesifik).
- * Operasi banyak dokumen memakai writeBatch/runTransaction; eliminasi dijaga
- * transaksi yang MEMBACA ULANG semua suara di dalam transaksi.
+ * Semua aksi operator (mutasi Supabase v4.0 — pengganti Firestore).
+ * - Nomor urut peserta dihitung PER KATEGORI (1..n per kategori — bukan counter global).
+ * - Eliminasi/lanjut/reset/rollback diproses server lewat RPC Postgres (atomik).
+ * - Tanpa audit log (fitur dihapus di v4.0 atas permintaan).
  */
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  increment,
-  limit,
-  orderBy,
-  query,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
-} from "firebase/firestore";
-import { getDb } from "./firebase";
-import { logAudit } from "./audit";
-import { groupKeyFor, normalizeName } from "./normalize";
-import { computeRecallResults, nextRoundType, suggestQuota } from "./scoring";
+import { isClient, sb, sbErrorText } from "./supabase";
+import { normalizeName, compareBibs } from "./normalize";
+import { computeRecallResults, decideRecall, computeRule10, computeRule11, nextRoundType, suggestQuota } from "./scoring";
 import { evaluateElimination, type TieResolution } from "./elimination";
-import { DEFAULT_DANCES, isValidCustomDanceCode, DANCE_CODES } from "./dances";
+import { DEFAULT_DANCES, isValidCustomDanceCode } from "./dances";
 import type { EventStatus, RoundType, WithId } from "./types";
 
-const err = (msg: string): never => { throw new Error(msg); };
+function err(msg: string): never { throw new Error(msg); }
+
+function throwIfErr(e: { message?: string } | null) {
+  if (e) throw new Error(sbErrorText(e));
+}
 
 // ---------------------------------------------------------------------------
 // Event
@@ -45,181 +32,115 @@ export async function createEvent(
   if (!/^[A-Z0-9_-]{3,24}$/.test(cleanCode)) {
     err("Kode lomba 3-24 karakter (huruf besar, angka, - atau _)");
   }
-  const db = getDb();
-  const dup = await getDocs(query(collection(db, "events"), where("code", "==", cleanCode), limit(1)));
-  if (!dup.empty) err(`Kode lomba "${cleanCode}" sudah dipakai event lain`);
-  const ref = doc(collection(db, "events"));
-  await setDoc(ref, {
-    name: name.trim(),
-    code: cleanCode,
-    status: "persiapan" as EventStatus,
-    activeCategoryId: null,
-    activeRoundId: null,
-    pointsTable: [7, 5, 4, 3, 2, 1],
-    date: info?.date?.trim() ?? "",
-    location: info?.location?.trim() ?? "",
-    description: info?.description?.trim() ?? "",
-    pinRequired: info?.pinRequired === true,
-    createdAt: serverTimestamp(),
-  });
-  // Master dance default per event (bisa diatur operator di tab Kategori)
-  const batch = writeBatch(db);
-  DEFAULT_DANCES.forEach((d, i) => {
-    batch.set(doc(db, "events", ref.id, "dances", d.code), { code: d.code, name: d.name, active: true, order: i + 1 });
-  });
-  await batch.commit();
-  await logAudit(ref.id, { actor, action: "EVENT_BUAT", detail: `Event "${name}" (kode ${cleanCode}) dibuat` });
-  return ref.id;
+  const db = sb();
+  const dup = await db.from("events").select("id").eq("code", cleanCode).limit(1);
+  if (dup.data && dup.data.length > 0) err(`Kode lomba "${cleanCode}" sudah dipakai event lain`);
+  const { data, error } = await db
+    .from("events")
+    .insert({
+      name: name.trim(),
+      code: cleanCode,
+      status: "persiapan" as EventStatus,
+      activeCategoryId: null,
+      activeRoundId: null,
+      pointsTable: [7, 5, 4, 3, 2, 1],
+      date: info?.date?.trim() ?? "",
+      location: info?.location?.trim() ?? "",
+      description: info?.description?.trim() ?? "",
+      pinRequired: info?.pinRequired === true,
+    })
+    .select("id")
+    .single();
+  throwIfErr(error);
+  const eventId = String(data!.id);
+  // Master dance default per event (dikelola operator di tab Kategori)
+  const { error: dErr } = await db.from("dances").insert(
+    DEFAULT_DANCES.map((d, i) => ({ event_id: eventId, code: d.code, name: d.name, active: true, order: i + 1, custom: false }))
+  );
+  if (dErr) console.warn("Master dance gagal dibuat:", dErr.message);
+  return eventId;
 }
 
 export async function updateEvent(
   actor: string,
   eventId: string,
-  patch: {
-    name?: string;
-    status?: EventStatus;
-    pointsTable?: number[];
-    date?: string;
-    location?: string;
-    description?: string;
-    pinRequired?: boolean;
-  }
+  patch: { name?: string; status?: EventStatus; pointsTable?: number[]; date?: string; location?: string; description?: string; pinRequired?: boolean }
 ) {
-  await updateDoc(doc(getDb(), "events", eventId), patch);
-  await logAudit(eventId, { actor, action: "EVENT_UBAH", detail: `Diubah: ${Object.keys(patch).join(", ")}`, after: patch });
+  const row: Record<string, unknown> = { ...patch };
+  const { error } = await sb().from("events").update(row).eq("id", eventId);
+  throwIfErr(error);
 }
 
-/**
- * V3.3 — Saklar otomatisasi ronde (kartu "Otomatisasi Ronde" di tab Ronde & Eliminasi):
- * gugur otomatis, lanjutkan otomatis, dan resolusi seri untuk mode otomatis.
- */
+/** V3.3 — Saklar otomatisasi ronde (kartu "Otomatisasi Ronde" di tab Ronde & Eliminasi). */
 export async function setEventAutomation(
   actor: string,
   eventId: string,
   patch: { autoEliminate?: boolean; autoAdvance?: boolean; autoTieResolution?: "all" | "eliminate" }
 ) {
-  await updateDoc(doc(getDb(), "events", eventId), patch);
-  const label: string[] = [];
-  if (patch.autoEliminate !== undefined) label.push(`Gugur otomatis ${patch.autoEliminate ? "AKTIF" : "MATI"}`);
-  if (patch.autoAdvance !== undefined) label.push(`Lanjutkan otomatis ${patch.autoAdvance ? "AKTIF" : "MATI"}`);
-  if (patch.autoTieResolution !== undefined) label.push(`Resolusi seri: ${patch.autoTieResolution === "all" ? "loloskan semua" : "gugurkan semua"}`);
-  await logAudit(eventId, { actor, action: "OTOMATISASI_UBAH", detail: label.join(" · "), after: patch });
+  const row: Record<string, unknown> = {};
+  if (patch.autoEliminate !== undefined) row.auto_eliminate = patch.autoEliminate;
+  if (patch.autoAdvance !== undefined) row.auto_advance = patch.autoAdvance;
+  if (patch.autoTieResolution !== undefined) row.auto_tie_resolution = patch.autoTieResolution;
+  const { error } = await sb().from("events").update(row).eq("id", eventId);
+  throwIfErr(error);
 }
 
 /** Ganti kode lomba (dipakai juri untuk login) dengan validasi keunikan. */
 export async function updateEventCode(actor: string, eventId: string, code: string): Promise<void> {
   const cleanCode = code.trim().toUpperCase();
   if (!/^[A-Z0-9_-]{3,24}$/.test(cleanCode)) err("Kode lomba 3-24 karakter (huruf besar, angka, - atau _)");
-  const db = getDb();
-  const dup = await getDocs(query(collection(db, "events"), where("code", "==", cleanCode), limit(1)));
-  if (!dup.empty && dup.docs[0].id !== eventId) err(`Kode lomba "${cleanCode}" sudah dipakai event lain`);
-  await updateDoc(doc(db, "events", eventId), { code: cleanCode });
-  await logAudit(eventId, { actor, action: "EVENT_UBAH", detail: `Kode lomba diganti menjadi ${cleanCode}` });
+  const db = sb();
+  const dup = await db.from("events").select("id").eq("code", cleanCode).limit(1);
+  const dupList = (dup.data ?? []) as { id: string }[];
+  if (dupList.length > 0 && dupList[0].id !== eventId) err(`Kode lomba "${cleanCode}" sudah dipakai event lain`);
+  const { error } = await db.from("events").update({ code: cleanCode }).eq("id", eventId);
+  throwIfErr(error);
 }
 
 export async function deleteEventFull(actor: string, eventId: string): Promise<void> {
-  const db = getDb();
-  const catIds = (await getDocs(collection(db, `events/${eventId}/categories`))).docs.map((d) => d.id);
-  for (const cid of catIds) {
-    const roundIds = (await getDocs(collection(db, `events/${eventId}/categories/${cid}/rounds`))).docs.map((d) => d.id);
-    for (const rid of roundIds) {
-      await deleteAllDocs(`events/${eventId}/categories/${cid}/rounds/${rid}/drafts`);
-      await deleteAllDocs(`events/${eventId}/categories/${cid}/rounds/${rid}/votes`);
-      await deleteDoc(doc(db, `events/${eventId}/categories/${cid}/rounds/${rid}`));
-    }
-    await deleteAllDocs(`events/${eventId}/categories/${cid}/participants`);
-    await deleteAllDocs(`events/${eventId}/categories/${cid}/participantsTrash`);
-    await deleteDoc(doc(db, `events/${eventId}/categories/${cid}`));
-  }
-  await deleteAllDocs(`events/${eventId}/auditLogs`);
-  await deleteAllDocs(`events/${eventId}/judgeSessions`);
-  const judgeDocs = await getDocs(collection(db, `events/${eventId}/judges`));
-  for (const d of judgeDocs.docs) await deleteDoc(d.ref);
-  await deleteDoc(doc(db, `events/${eventId}/private/judgePins`)).catch(() => undefined);
-  await deleteDoc(doc(db, `events/${eventId}/counters/main`)).catch(() => undefined);
-  await deleteAllDocs(`events/${eventId}/published`);
-  await deleteDoc(doc(db, `events/${eventId}`));
-  await logAudit(eventId, { actor, action: "EVENT_HAPUS", detail: "Event dihapus lengkap" }).catch(() => undefined);
-}
-
-async function deleteAllDocs(path: string): Promise<void> {
-  const db = getDb();
-  for (;;) {
-    const snap = await getDocs(query(collection(db, path), limit(300)));
-    if (snap.empty) return;
-    const batch = writeBatch(db);
-    snap.docs.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
-  }
+  // Semua tabel anak punya ON DELETE CASCADE — satu delete membersihkan semuanya.
+  const { error } = await sb().from("events").delete().eq("id", eventId);
+  throwIfErr(error);
 }
 
 export async function setActiveRound(actor: string, eventId: string, catId: string | null, roundId: string | null) {
-  await updateDoc(doc(getDb(), "events", eventId), { activeCategoryId: catId, activeRoundId: roundId });
-  await logAudit(eventId, { actor, action: "AKTIF_UBAH", detail: `Kategori/ronde aktif diganti` });
+  const { error } = await sb().from("events").update({ active_category_id: catId, active_round_id: roundId }).eq("id", eventId);
+  throwIfErr(error);
 }
 
 /**
  * GO-LIVE 1 KLIK (V3.1): buka ronde + set kategori/ronde aktif + konfirmasi SEMUA sesi juri
- * dalam SATU batch — semua tablet juri berubah dalam <1 detik lewat onSnapshot,
- * tanpa perlu konfirmasi per perangkat dan tanpa refresh.
+ * dalam SATU RPC Postgres — semua tablet juri berubah <1 detik lewat realtime.
  */
 export async function openRoundLive(actor: string, eventId: string, catId: string, roundId: string, roundLabel: string) {
-  const db = getDb();
-  const batch = writeBatch(db);
-  batch.update(doc(db, "events", eventId), { activeCategoryId: catId, activeRoundId: roundId });
-  batch.update(doc(db, "events", eventId, "categories", catId, "rounds", roundId), {
-    status: "open",
-    openedAt: serverTimestamp(),
-    openedBy: actor,
-  });
-  const sessions = await getDocs(collection(db, "events", eventId, "judgeSessions"));
-  let confirmed = 0;
-  sessions.forEach((s) => {
-    if ((s.data() as { confirmed?: boolean }).confirmed !== true) {
-      batch.update(s.ref, { confirmed: true });
-      confirmed++;
-    }
-  });
-  await batch.commit();
-  await logAudit(eventId, {
-    actor,
-    action: "RONDE_BUKA",
-    detail: `Ronde ${roundLabel} GO-LIVE 1 klik${confirmed > 0 ? ` — ${confirmed} sesi juri ikut dikonfirmasi` : ""}`,
-  });
+  const { data, error } = await sb().rpc("open_round_live", { p_event: eventId, p_cat: catId, p_round: roundId });
+  throwIfErr(error);
+  return (data as { confirmed?: number } | null)?.confirmed ?? 0;
 }
 
 /**
  * Aktifkan kategori dari kartu (tab Kategori): pilih ronde target otomatis —
- * ronde aktif bila milik kategori ini, kalau tidak ada ronde pertama kategori —
+ * ronde aktif bila milik kategori ini, kalau tidak ronde pertama kategori —
  * lalu go-live via openRoundLive. Kategori tanpa ronde tetap sekadar "aktif".
  */
 export async function activateCategoryLive(actor: string, eventId: string, catId: string, catName: string) {
-  const db = getDb();
-  const evSnap = await getDoc(doc(db, "events", eventId));
-  const ev = (evSnap.data() ?? {}) as { activeCategoryId?: string | null; activeRoundId?: string | null };
+  const db = sb();
+  const { data: evData, error: evErr } = await db.from("events").select("active_category_id, active_round_id").eq("id", eventId).single();
+  throwIfErr(evErr);
+  const ev = (evData ?? {}) as { active_category_id?: string | null; active_round_id?: string | null };
   let roundId: string | null = null;
-  let roundLabel = "";
-  if (ev.activeCategoryId === catId && ev.activeRoundId) {
-    const rSnap = await getDoc(doc(db, "events", eventId, "categories", catId, "rounds", ev.activeRoundId));
-    if (rSnap.exists()) {
-      const r = rSnap.data() as { index: number; type: string };
-      roundId = rSnap.id;
-      roundLabel = `${r.index} ${r.type}`;
-    }
+  if (ev.active_category_id === catId && ev.active_round_id) {
+    const { data: r } = await db.from("rounds").select("id, index, type, status").eq("id", ev.active_round_id).maybeSingle();
+    if (r) roundId = String(r.id);
   }
   if (!roundId) {
-    const rs = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds"), orderBy("index"), limit(1)));
-    if (!rs.empty) {
-      const r = rs.docs[0].data() as { index: number; type: string };
-      roundId = rs.docs[0].id;
-      roundLabel = `${r.index} ${r.type}`;
-    }
+    const { data: rs } = await db.from("rounds").select("id, index, type").eq("category_id", catId).order("index").limit(1);
+    if (rs && rs.length > 0) roundId = String(rs[0].id);
   }
   if (roundId) {
-    await openRoundLive(actor, eventId, catId, roundId, roundLabel);
+    await openRoundLive(actor, eventId, catId, roundId, catName);
   } else {
     await setActiveRound(actor, eventId, catId, null);
-    await logAudit(eventId, { actor, action: "AKTIF_UBAH", detail: `Kategori ${catName} aktif — belum punya ronde, buat ronde dulu agar juri bisa menilai` });
   }
 }
 
@@ -230,25 +151,33 @@ export async function activateCategoryLive(actor: string, eventId: string, catId
 export async function addJudge(actor: string, eventId: string, name: string, pin: string, order: number, allowedCategories?: string[]): Promise<string> {
   if (!name.trim()) err("Nama juri wajib diisi");
   const cleanPin = pin.trim();
-  // PIN opsional (spesifikasi V2 B.2): bila diisi wajib 4-6 angka; kosong = tanpa PIN
-  // (berlaku ketika event memakai mode "tanpa PIN").
   if (cleanPin && !/^\d{4,6}$/.test(cleanPin)) err("PIN harus 4-6 angka (atau dikosongkan bila mode tanpa PIN)");
-  const db = getDb();
-  const ref = doc(collection(db, "events", eventId, "judges"));
-  await setDoc(ref, {
-    name: name.trim(),
-    order,
-    active: true,
-    ...(allowedCategories && allowedCategories.length > 0 ? { allowedCategories } : {}),
-    createdAt: serverTimestamp(),
-    lastSeen: null,
-    online: false,
-  });
-  if (cleanPin) {
-    await setDoc(doc(db, "events", eventId, "private", "judgePins"), { [ref.id]: cleanPin }, { merge: true });
-  }
-  await logAudit(eventId, { actor, action: "JURI_TAMBAH", detail: `Juri "${name}" (nomor ${order}${cleanPin ? ", PIN diatur" : ", tanpa PIN"}) ditambahkan` });
-  return ref.id;
+  const db = sb();
+  const { data, error } = await db
+    .from("judges")
+    .insert({
+      event_id: eventId,
+      name: name.trim(),
+      order,
+      active: true,
+      ...(allowedCategories && allowedCategories.length > 0 ? { allowed_categories: allowedCategories } : {}),
+    })
+    .select("id")
+    .single();
+  throwIfErr(error);
+  const judgeId = String(data!.id);
+  if (cleanPin) await upsertJudgePin(eventId, judgeId, cleanPin);
+  return judgeId;
+}
+
+async function upsertJudgePin(eventId: string, judgeId: string, pin: string | null) {
+  const db = sb();
+  const { data: existing } = await db.from("event_pins").select("pins").eq("event_id", eventId).maybeSingle();
+  const pins = ((existing?.pins as Record<string, string> | null) ?? {});
+  if (pin === null) delete pins[judgeId];
+  else pins[judgeId] = pin;
+  const { error } = await db.from("event_pins").upsert({ event_id: eventId, pins }, { onConflict: "event_id" });
+  throwIfErr(error);
 }
 
 /** Buat cepat N juri sekaligus: "Juri 1..N" + satu PIN bersama (opsional). Spesifikasi V2 B.2. */
@@ -257,45 +186,51 @@ export async function quickAddJudges(actor: string, eventId: string, count: numb
   if (!Number.isFinite(n) || n < 1 || n > 40) err("Jumlah juri 1-40");
   const cleanPin = sharedPin.trim();
   if (cleanPin && !/^\d{4,6}$/.test(cleanPin)) err("PIN harus 4-6 angka (atau dikosongkan bila mode tanpa PIN)");
-  const db = getDb();
-  const ids: string[] = [];
-  const judges: { id: string; name: string }[] = [];
-  const batch = writeBatch(db);
-  for (let i = 0; i < n; i++) {
-    const ref = doc(collection(db, "events", eventId, "judges"));
-    const name = `Juri ${startOrder + i}`;
-    batch.set(ref, { name, order: startOrder + i, active: true, createdAt: serverTimestamp(), lastSeen: null, online: false });
-    ids.push(ref.id);
-    judges.push({ id: ref.id, name });
-  }
+  const db = sb();
+  const rows = Array.from({ length: n }, (_, i) => ({
+    event_id: eventId,
+    name: `Juri ${startOrder + i}`,
+    ord: startOrder + i,
+    active: true,
+  }));
+  const { data, error } = await db.from("judges").insert(rows).select("id");
+  throwIfErr(error);
+  const ids = (data ?? []).map((r) => String(r.id));
   if (cleanPin) {
-    const pinMap = Object.fromEntries(judges.map((j) => [j.id, cleanPin]));
-    batch.set(doc(db, "events", eventId, "private", "judgePins"), pinMap, { merge: true });
+    const pins = Object.fromEntries(ids.map((id) => [id, cleanPin]));
+    const { error: pErr } = await db.from("event_pins").upsert({ event_id: eventId, pins }, { onConflict: "event_id" });
+    throwIfErr(pErr);
   }
-  await batch.commit();
-  await logAudit(eventId, { actor, action: "JURI_TAMBAH", detail: `${n} juri dibuat cepat (nomor ${startOrder}-${startOrder + n - 1}${cleanPin ? ", PIN bersama" : ", tanpa PIN"})` });
   return ids;
 }
 
 export async function updateJudge(actor: string, eventId: string, judgeId: string, patch: { name?: string; active?: boolean; order?: number; allowedCategories?: string[] }) {
-  // array kosong = boleh semua kategori (rules: empty list -> allowedAll); tetap ditulis
-  await updateDoc(doc(getDb(), "events", eventId, "judges", judgeId), patch);
-  await logAudit(eventId, { actor, action: "JURI_UBAH", detail: `Juri ${judgeId} diubah`, after: patch });
+  const row: Record<string, unknown> = {};
+  if (patch.name !== undefined) row.name = patch.name;
+  if (patch.active !== undefined) row.active = patch.active;
+  if (patch.order !== undefined) row.ord = patch.order;
+  if (patch.allowedCategories !== undefined) row.allowed_categories = patch.allowedCategories;
+  const { error } = await sb().from("judges").update(row).eq("id", judgeId);
+  throwIfErr(error);
 }
 
 export async function setJudgePin(actor: string, eventId: string, judgeId: string, pin: string) {
   if (!/^\d{4,6}$/.test(pin)) err("PIN harus 4-6 angka");
-  await setDoc(doc(getDb(), "events", eventId, "private", "judgePins"), { [judgeId]: pin }, { merge: true });
-  await logAudit(eventId, { actor, action: "JURI_PIN", detail: `PIN juri ${judgeId} diganti` });
+  await upsertJudgePin(eventId, judgeId, pin);
 }
 
 export async function deleteJudge(actor: string, eventId: string, judgeId: string, judgeName: string) {
-  const db = getDb();
-  await deleteDoc(doc(db, "events", eventId, "judges", judgeId));
-  await setDoc(doc(db, "events", eventId, "private", "judgePins"), { [judgeId]: null }, { merge: true });
-  await logAudit(eventId, { actor, action: "JURI_HAPUS", detail: `Juri "${judgeName}" dihapus (PIN dicabut)` });
+  const db = sb();
+  const { error } = await db.from("judges").delete().eq("id", judgeId);
+  throwIfErr(error);
+  await upsertJudgePin(eventId, judgeId, null);
 }
 
+/**
+ * Geser urutan dokumen satu langkah (tombol naik/turun).
+ * basePath format lama Firestore: ["events", <eventId>, "judges"] atau
+ * ["events", <eventId>, "categories", <catId>, "participants"].
+ */
 export async function reorderDocs(
   actor: string,
   eventId: string,
@@ -309,17 +244,30 @@ export async function reorderDocs(
   const idx = sorted.findIndex((x) => x.id === id);
   const swapWith = sorted[idx + dir];
   if (idx < 0 || !swapWith) return;
-  const db = getDb();
-  const batch = writeBatch(db);
-  batch.update(doc(db, [...basePath, id].join("/")), { order: swapWith.order });
-  batch.update(doc(db, [...basePath, swapWith.id].join("/")), { order: sorted[idx].order });
-  await batch.commit();
-  await logAudit(eventId, { actor, action: "URUT_UBAH", detail: `Urutan ${label} digeser ${dir > 0 ? "turun" : "naik"}` });
+  await swapOrders(basePath, id, swapWith.id, swapWith.order, sorted[idx].order);
+}
+
+async function swapOrders(basePath: string[], idA: string, idB: string, orderA: number, orderB: number) {
+  const { table, idField } = tableFromBasePath(basePath);
+  const db = sb();
+  const { error: e1 } = await db.from(table).update({ ord: orderA }).eq(idField, idA);
+  throwIfErr(e1);
+  const { error: e2 } = await db.from(table).update({ ord: orderB }).eq(idField, idB);
+  throwIfErr(e2);
+}
+
+function tableFromBasePath(basePath: string[]): { table: string; idField: string; catId?: string } {
+  const last = basePath[basePath.length - 1];
+  if (last === "participants") return { table: "participants", idField: "id", catId: basePath[3] };
+  if (last === "categories") return { table: "categories", idField: "id" };
+  if (last === "judges") return { table: "judges", idField: "id" };
+  if (last === "dances") return { table: "dances", idField: "code" };
+  err(`Urutan tidak didukung untuk ${last}`);
 }
 
 /**
- * Murni (tanpa Firestore): susun ulang daftar sehingga `id` menempati
- * `targetIndex` pada susunan akhir. Dipakai geser-drag & "pindah ke posisi".
+ * Murni (tanpa I/O): susun ulang daftar sehingga `id` menempati `targetIndex`.
+ * Dipakai geser-drag & "pindah ke posisi".
  */
 export function computeNewOrder(list: WithId<{ order: number }>[], id: string, targetIndex: number): WithId<{ order: number }>[] {
   const sorted = [...list].sort((a, b) => a.order - b.order);
@@ -333,7 +281,7 @@ export function computeNewOrder(list: WithId<{ order: number }>[], id: string, t
   return next;
 }
 
-/** Pindahkan dokumen ke posisi target (semua `order` yang berubah ditulis dalam satu batch). */
+/** Pindahkan dokumen ke posisi target (semua `order` yang berubah ditulis). */
 export async function moveDocTo(
   actor: string,
   eventId: string,
@@ -346,29 +294,23 @@ export async function moveDocTo(
   const sorted = [...list].sort((a, b) => a.order - b.order);
   const next = computeNewOrder(sorted, id, targetIndex);
   if (next === sorted) return;
-  const db = getDb();
-  const batch = writeBatch(db);
-  let changes = 0;
-  next.forEach((x, i) => {
-    if (x.order !== i) {
-      batch.update(doc(db, [...basePath, x.id].join("/")), { order: i });
-      changes++;
-    }
-  });
-  if (changes === 0) return;
-  await batch.commit();
-  const finalPos = next.findIndex((x) => x.id === id) + 1;
-  await logAudit(eventId, { actor, action: "URUT_UBAH", detail: `${label} dipindah ke posisi ${finalPos}/${next.length}` });
+  const { table, idField } = tableFromBasePath(basePath);
+  const db = sb();
+  const updates = next.filter((x, i) => x.order !== i).map((x, i) => ({ id: x.id, order: i }));
+  for (const u of updates) {
+    const { error } = await db.from(table).update({ ord: u.order }).eq(idField, u.id);
+    throwIfErr(error);
+  }
 }
 
 export async function revokeSession(actor: string, eventId: string, uid: string, judgeId: string) {
-  await deleteDoc(doc(getDb(), "events", eventId, "judgeSessions", uid));
-  await logAudit(eventId, { actor, action: "SESI_CABUT", detail: `Sesi juri ${judgeId} (perangkat ${uid.slice(0, 6)}…) dicabut` });
+  const { error } = await sb().from("judge_sessions").delete().eq("uid", uid);
+  throwIfErr(error);
 }
 
 export async function confirmSession(actor: string, eventId: string, uid: string, judgeId: string) {
-  await updateDoc(doc(getDb(), "events", eventId, "judgeSessions", uid), { confirmed: true });
-  await logAudit(eventId, { actor, action: "SESI_KONFIRMASI", detail: `Sesi juri ${judgeId} dikonfirmasi` });
+  const { error } = await sb().from("judge_sessions").update({ confirmed: true }).eq("uid", uid);
+  throwIfErr(error);
 }
 
 // ---------------------------------------------------------------------------
@@ -382,10 +324,15 @@ export interface CreateCategoryResult {
   duplicateName?: string;
 }
 
+/** Nomor urut kategori berikutnya = max(order) event + 1. */
+async function nextCategoryOrder(eventId: string): Promise<number> {
+  const { data } = await sb().from("categories").select("ord").eq("event_id", eventId).order("ord", { ascending: false }).limit(1);
+  return ((data?.[0] as { ord?: number } | undefined)?.ord ?? 0) + 1;
+}
+
 /**
  * Buat kategori baru. Bila nama (setelah normalisasi) sudah ada, TIDAK langsung dibuat:
  * dikembalikan duplikat agar operator memilih gabungkan / buat terpisah.
- * mode 'separate' + duplicateKey: buat terpisah tetapi masuk grup hasil yang sama.
  */
 export async function createCategory(
   actor: string,
@@ -397,44 +344,40 @@ export async function createCategory(
   if (!name.trim()) err("Nama kategori wajib diisi");
   if (dances.length === 0) err("Pilih minimal satu dance");
   if (dances.length > 10) err("Maksimal 10 dance per kategori");
-  const db = getDb();
+  const db = sb();
   const normalized = normalizeName(name);
-  const dup = await getDocs(query(collection(db, "events", eventId, "categories"), where("normalizedName", "==", normalized), limit(1)));
-  if (!dup.empty && !opts?.duplicateKey) {
-    return { ok: false, duplicateId: dup.docs[0].id, duplicateName: dup.docs[0].data().name as string };
+  const dup = await db.from("categories").select("id, name").eq("event_id", eventId).eq("normalized_name", normalized).limit(1);
+  if (dup.data && dup.data.length > 0 && !opts?.duplicateKey) {
+    return { ok: false, duplicateId: String(dup.data[0].id), duplicateName: String(dup.data[0].name) };
   }
-  const nextOrder = await runTransaction(db, async (tx) => {
-    const counterRef = doc(db, "events", eventId, "counters", "main");
-    const snap = await tx.get(counterRef);
-    const next = (snap.exists() ? (snap.data().nextCategoryOrder ?? 1) : 1) as number;
-    tx.set(counterRef, { nextCategoryOrder: next + 1 }, { merge: true });
-    return next;
-  });
-  const ref = doc(collection(db, "events", eventId, "categories"));
-  await setDoc(ref, {
-    name: name.trim(),
-    normalizedName: normalized,
-    groupKey: opts?.duplicateKey ?? normalized,
-    order: nextOrder,
-    dances,
-    active: true,
-    ...(opts?.sourceLines && opts.sourceLines.length > 0 ? { sourceLines: opts.sourceLines } : {}),
-    createdAt: serverTimestamp(),
-  });
-  await logAudit(eventId, { actor, action: "KATEGORI_TAMBAH", detail: `Kategori "${name}" (#${nextOrder}, dance: ${dances.join(", ")})` });
-  return { ok: true, id: ref.id };
+  const order = await nextCategoryOrder(eventId);
+  const { data, error } = await db
+    .from("categories")
+    .insert({
+      event_id: eventId,
+      name: name.trim(),
+      normalized_name: normalized,
+      group_key: opts?.duplicateKey ?? normalized,
+      ord: order,
+      dances,
+      active: true,
+      ...(opts?.sourceLines && opts.sourceLines.length > 0 ? { source_lines: opts.sourceLines } : {}),
+    })
+    .select("id")
+    .single();
+  throwIfErr(error);
+  return { ok: true, id: String(data!.id) };
 }
 
-/** Aktifkan / nonaktifkan kategori (nonaktif = tidak muncul di tablet juri & pemilihan ronde). */
+/** Aktifkan / nonaktifkan kategori. */
 export async function setCategoryActive(actor: string, eventId: string, catId: string, active: boolean) {
-  await updateDoc(doc(getDb(), "events", eventId, "categories", catId), { active });
-  await logAudit(eventId, { actor, action: "KATEGORI_STATUS", detail: `Kategori ${catId} ${active ? "diaktifkan" : "dinonaktifkan"}` });
+  const { error } = await sb().from("categories").update({ active }).eq("id", catId);
+  throwIfErr(error);
 }
 
 /**
- * IMPOR KATEGORI DARI KATALOG — seluruh 116 baris dokumen "nama kategori.doc" (V2 bagian D).
- * Idempoten: kategori dengan normalizedName yang sudah ada DILEWATI (tidak menimpa).
- * Satu writeBatch per maks 450 operasi (aman di bawah batas 500 Firestore).
+ * IMPOR KATEGORI DARI KATALOG — seluruh 117 baris katalog (V2 bagian D).
+ * Idempoten: kategori dengan normalized_name yang sudah ada DILEWATI.
  */
 export async function importCategoriesFromCatalog(
   actor: string,
@@ -442,8 +385,7 @@ export async function importCategoriesFromCatalog(
   rows: { name: string; dances: string[]; line: number }[]
 ): Promise<{ added: number; skipped: number; names: string[] }> {
   if (rows.length === 0) err("Tidak ada kategori untuk diimpor");
-  const db = getDb();
-  // Kelompokkan baris dengan nama sama menjadi satu kategori multi-dance (V2-D: relasi kategori-dance)
+  const db = sb();
   const groups = new Map<string, { name: string; dances: string[]; lines: number[] }>();
   for (const r of rows) {
     const g = groups.get(r.name) ?? { name: r.name, dances: [], lines: [] };
@@ -451,98 +393,74 @@ export async function importCategoriesFromCatalog(
     g.lines.push(r.line);
     groups.set(r.name, g);
   }
-  const existing = await getDocs(collection(db, "events", eventId, "categories"));
-  const existingNames = new Set(existing.docs.map((d) => (d.data() as { normalizedName?: string }).normalizedName));
+  const existing = await db.from("categories").select("normalized_name").eq("event_id", eventId);
+  const existingNames = new Set(((existing.data ?? []) as { normalized_name: string }[]).map((r) => r.normalized_name));
 
-  let added = 0;
-  let skipped = 0;
+  let order = await nextCategoryOrder(eventId);
+  const toInsert: Record<string, unknown>[] = [];
   const addedNames: string[] = [];
-  let batch = writeBatch(db);
-  let ops = 0;
-  let order = existing.size + 1;
-
-  const commitAndReset = async () => {
-    if (ops > 0) await batch.commit();
-    batch = writeBatch(db);
-    ops = 0;
-  };
-
+  let skipped = 0;
   for (const g of groups.values()) {
     const normalized = normalizeName(g.name);
     if (existingNames.has(normalized)) {
       skipped += 1;
       continue;
     }
-    batch.set(doc(collection(db, "events", eventId, "categories")), {
+    toInsert.push({
+      event_id: eventId,
       name: g.name,
-      normalizedName: normalized,
-      groupKey: normalized,
-      order,
+      normalized_name: normalized,
+      group_key: normalized,
+      ord: order++,
       dances: g.dances,
       active: true,
-      sourceLines: g.lines,
-      createdAt: serverTimestamp(),
+      source_lines: g.lines,
     });
     existingNames.add(normalized);
     addedNames.push(g.name);
-    order += 1;
-    added += 1;
-    ops += 1;
-    if (ops >= 450) await commitAndReset();
   }
-  await commitAndReset();
-  await logAudit(eventId, {
-    actor,
-    action: "KATEGORI_IMPOR",
-    detail: `Impor katalog: ${added} kategori ditambahkan (${addedNames.length ? addedNames[0] + (addedNames.length > 1 ? ` +${addedNames.length - 1} lainnya` : "") : "-"}), ${skipped} dilewati (sudah ada)`,
-  });
-  return { added, skipped, names: addedNames };
+  if (toInsert.length > 0) {
+    const { error } = await db.from("categories").insert(toInsert);
+    throwIfErr(error);
+  }
+  return { added: addedNames.length, skipped, names: addedNames };
 }
 
 export async function updateCategory(actor: string, eventId: string, catId: string, patch: { name?: string; dances?: string[]; groupKey?: string }) {
-  const full: Record<string, unknown> = { ...patch };
+  const row: Record<string, unknown> = {};
   if (patch.name) {
-    full.name = patch.name.trim();
-    full.normalizedName = normalizeName(patch.name);
+    row.name = patch.name.trim();
+    row.normalized_name = normalizeName(patch.name);
   }
-  await updateDoc(doc(getDb(), "events", eventId, "categories", catId), full);
-  await logAudit(eventId, { actor, action: "KATEGORI_UBAH", detail: `Kategori ${catId} diubah`, after: patch });
+  if (patch.dances) row.dances = patch.dances;
+  if (patch.groupKey) row.group_key = patch.groupKey;
+  const { error } = await sb().from("categories").update(row).eq("id", catId);
+  throwIfErr(error);
 }
 
 export async function deleteCategory(actor: string, eventId: string, catId: string, catName: string) {
-  const db = getDb();
-  const rounds = await getDocs(collection(db, "events", eventId, "categories", catId, "rounds"));
-  for (const r of rounds.docs) {
-    const votes = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds", r.id, "votes"), limit(1)));
-    if (!votes.empty) err(`Kategori "${catName}" sudah memiliki suara dan tidak bisa dihapus`);
-    const drafts = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds", r.id, "drafts"), limit(1)));
-    if (!drafts.empty) err(`Kategori "${catName}" masih punya draft juri - hapus ronde/draft dulu`);
-  }
-  for (const r of rounds.docs) await deleteDoc(r.ref);
-  const parts = await getDocs(collection(db, "events", eventId, "categories", catId, "participants"));
-  const batch = writeBatch(db);
-  parts.docs.forEach((d) => batch.delete(d.ref));
-  batch.delete(doc(db, "events", eventId, "categories", catId));
-  await batch.commit();
-  await logAudit(eventId, { actor, action: "KATEGORI_HAPUS", detail: `Kategori "${catName}" dihapus` });
+  const db = sb();
+  const { data: votes } = await db.from("votes").select("id").eq("category_id", catId).limit(1);
+  if (votes && votes.length > 0) err(`Kategori "${catName}" sudah memiliki suara dan tidak bisa dihapus`);
+  const { data: drafts } = await db.from("drafts").select("id").eq("category_id", catId).limit(1);
+  if (drafts && drafts.length > 0) err(`Kategori "${catName}" masih punya draft juri — hapus ronde/draft dulu`);
+  const { error } = await db.from("categories").delete().eq("id", catId);
+  throwIfErr(error);
 }
 
-/** Gabungkan kategori terpilih jadi SATU grup hasil (groupKey sama, manual). */
+/** Gabungkan kategori terpilih jadi SATU grup hasil (group_key sama, manual). */
 export async function mergeCategories(actor: string, eventId: string, catIds: string[], label: string) {
   if (catIds.length < 2) err("Pilih minimal 2 kategori untuk digabungkan");
   const groupKey = `manual-${Date.now()}`;
-  const db = getDb();
-  const batch = writeBatch(db);
-  catIds.forEach((id) => batch.update(doc(db, "events", eventId, "categories", id), { groupKey }));
-  await batch.commit();
-  await logAudit(eventId, { actor, action: "KATEGORI_GABUNG", detail: `${catIds.length} kategori digabungkan: ${label}` });
+  const { error } = await sb().from("categories").update({ group_key: groupKey }).in("id", catIds);
+  throwIfErr(error);
   return groupKey;
 }
 
-/** Urai gabungan: kembalikan groupKey kategori ke nama ternormalisasinya. */
+/** Urai gabungan: kembalikan group_key kategori ke nama ternormalisasinya. */
 export async function unmergeCategory(actor: string, eventId: string, catId: string, catName: string) {
-  await updateDoc(doc(getDb(), "events", eventId, "categories", catId), { groupKey: groupKeyFor(catName) });
-  await logAudit(eventId, { actor, action: "KATEGORI_URAI", detail: `Gabungan kategori "${catName}" diurai` });
+  const { error } = await sb().from("categories").update({ group_key: normalizeName(catName) }).eq("id", catId);
+  throwIfErr(error);
 }
 
 // ---------------------------------------------------------------------------
@@ -552,23 +470,25 @@ export async function unmergeCategory(actor: string, eventId: string, catId: str
 export async function addEventDance(actor: string, eventId: string, code: string, name: string, order: number, custom: boolean) {
   const cleanCode = code.trim().toUpperCase();
   if (custom && !isValidCustomDanceCode(cleanCode)) err("Kode dance 1-6 huruf besar/angka");
-  const db = getDb();
-  const ref = doc(db, "events", eventId, "dances", cleanCode);
-  const existing = await getDoc(ref);
-  if (existing.exists()) err(`Kode dance "${cleanCode}" sudah ada`);
-  await setDoc(ref, { code: cleanCode, name: name.trim() || cleanCode, active: true, order, custom });
-  await logAudit(eventId, { actor, action: "DANCE_TAMBAH", detail: `Dance "${cleanCode}" (${name}) ditambahkan` });
+  const db = sb();
+  const existing = await db.from("dances").select("code").eq("event_id", eventId).eq("code", cleanCode).limit(1);
+  if (existing.data && existing.data.length > 0) err(`Kode dance "${cleanCode}" sudah ada`);
+  const { error } = await db.from("dances").insert({ event_id: eventId, code: cleanCode, name: name.trim() || cleanCode, active: true, ord: order, custom });
+  throwIfErr(error);
 }
 
 export async function updateEventDance(actor: string, eventId: string, code: string, patch: { name?: string; active?: boolean }) {
-  await updateDoc(doc(getDb(), "events", eventId, "dances", code), patch);
-  await logAudit(eventId, { actor, action: "DANCE_UBAH", detail: `Dance ${code} diubah`, after: patch });
+  const row: Record<string, unknown> = {};
+  if (patch.name !== undefined) row.name = patch.name;
+  if (patch.active !== undefined) row.active = patch.active;
+  const { error } = await sb().from("dances").update(row).eq("event_id", eventId).eq("code", code);
+  throwIfErr(error);
 }
 
 export async function deleteEventDance(actor: string, eventId: string, code: string, usedInCategories: number) {
-  if (usedInCategories > 0) err(`Dance ${code} masih dipakai ${usedInCategories} kategori - nonaktifkan saja bila tidak ingin dipakai`);
-  await deleteDoc(doc(getDb(), "events", eventId, "dances", code));
-  await logAudit(eventId, { actor, action: "DANCE_HAPUS", detail: `Dance ${code} dihapus` });
+  if (usedInCategories > 0) err(`Dance ${code} masih dipakai ${usedInCategories} kategori — nonaktifkan saja bila tidak ingin dipakai`);
+  const { error } = await sb().from("dances").delete().eq("event_id", eventId).eq("code", code);
+  throwIfErr(error);
 }
 
 export async function reorderEventDances(actor: string, eventId: string, list: WithId<{ order: number }>[], id: string, dir: -1 | 1) {
@@ -576,12 +496,11 @@ export async function reorderEventDances(actor: string, eventId: string, list: W
   const idx = sorted.findIndex((x) => x.id === id);
   const swapWith = sorted[idx + dir];
   if (idx < 0 || !swapWith) return;
-  const db = getDb();
-  const batch = writeBatch(db);
-  batch.update(doc(db, "events", eventId, "dances", id), { order: swapWith.order });
-  batch.update(doc(db, "events", eventId, "dances", swapWith.id), { order: sorted[idx].order });
-  await batch.commit();
-  await logAudit(eventId, { actor, action: "DANCE_URUT", detail: `Urutan dance digeser ${dir > 0 ? "turun" : "naik"}` });
+  const db = sb();
+  const { error: e1 } = await db.from("dances").update({ ord: swapWith.order }).eq("event_id", eventId).eq("code", id);
+  throwIfErr(e1);
+  const { error: e2 } = await db.from("dances").update({ ord: sorted[idx].order }).eq("event_id", eventId).eq("code", swapWith.id);
+  throwIfErr(e2);
 }
 
 // ---------------------------------------------------------------------------
@@ -590,35 +509,65 @@ export async function reorderEventDances(actor: string, eventId: string, list: W
 
 const BIB_RE = /^[A-Za-z0-9_-]{1,16}$/;
 
+/** Nomor urut peserta berikutnya = max(order) KATEGORI INI + 1 (bukan counter global). */
+async function nextParticipantOrder(catId: string): Promise<number> {
+  const { data } = await sb().from("participants").select("ord").eq("category_id", catId).order("ord", { ascending: false }).limit(1);
+  return ((data?.[0] as { ord?: number } | undefined)?.ord ?? 0) + 1;
+}
+
 export async function addParticipant(actor: string, eventId: string, catId: string, bib: string, name: string) {
   const cleanBib = bib.trim();
   if (!BIB_RE.test(cleanBib)) err("No. dada hanya boleh huruf/angka/-/_ (maks 16)");
   if (!name.trim()) err("Nama peserta wajib diisi");
-  const db = getDb();
-  const ref = doc(db, "events", eventId, "categories", catId, "participants", cleanBib);
-  const existing = await getDoc(ref);
-  if (existing.exists()) err(`No. dada ${cleanBib} sudah terpakai`);
-  const order = await runTransaction(db, async (tx) => {
-    const counterRef = doc(db, "events", eventId, "counters", "main");
-    const snap = await tx.get(counterRef);
-    const next = (snap.exists() ? (snap.data().nextParticipantOrder ?? 1) : 1) as number;
-    tx.set(counterRef, { nextParticipantOrder: next + 1 }, { merge: true });
-    return next;
+  const db = sb();
+  const existing = await db.from("participants").select("id, deleted").eq("category_id", catId).eq("bib", cleanBib).limit(1);
+  const row = (existing.data?.[0] ?? null) as { id: string; deleted: boolean } | null;
+  if (row && !row.deleted) err(`No. dada ${cleanBib} sudah terpakai`);
+  if (row && row.deleted) {
+    // Bangunkan kembali dari tong sampah
+    const { error } = await db.from("participants").update({ deleted: false, deleted_at: null, name: name.trim(), status: "active" }).eq("id", row.id);
+    throwIfErr(error);
+    return;
+  }
+  const order = await nextParticipantOrder(catId);
+  const { error } = await db.from("participants").insert({
+    event_id: eventId, category_id: catId, bib: cleanBib, name: name.trim(), order, status: "active",
   });
-  await setDoc(ref, { bib: cleanBib, name: name.trim(), order, status: "active", eliminatedInRoundId: null, createdAt: serverTimestamp() });
-  await logAudit(eventId, { actor, action: "PESERTA_TAMBAH", detail: `No. ${cleanBib} - ${name.trim()}` });
+  throwIfErr(error);
 }
 
+/**
+ * Parse tempelan untuk Impor Massal. Format per baris:
+ *   "no dada,nama"  ATAU  nama saja (no dada dibuat otomatis mulai dari
+ *   no dada terbesar di tempelan + 1 — atau 1 bila tidak ada).
+ */
 export function parseBulkParticipants(text: string): { bib: string; name: string }[] {
   const out: { bib: string; name: string }[] = [];
   const seen = new Set<string>();
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
+  const pendingNames: string[] = [];
+  let maxBib = 0;
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  // Tahap 1: kumpulkan baris; baris satu kolom = nama saja (no dada otomatis nanti)
+  for (const line of lines) {
     const parts = line.split(/[,;\t]/).map((s) => s.trim()).filter(Boolean);
-    if (parts.length < 2) continue;
+    if (parts.length === 0) continue;
+    if (parts.length === 1) {
+      pendingNames.push(parts[0]);
+      continue;
+    }
     const [bib, name] = parts;
     if (!BIB_RE.test(bib)) continue;
+    if (seen.has(bib)) continue;
+    seen.add(bib);
+    const n = parseInt(bib, 10);
+    if (Number.isFinite(n)) maxBib = Math.max(maxBib, n);
+    out.push({ bib, name });
+  }
+  // Tahap 2: nama tanpa no dada -> nomor otomatis lanjutan
+  for (const name of pendingNames) {
+    maxBib += 1;
+    const bib = String(maxBib);
     if (seen.has(bib)) continue;
     seen.add(bib);
     out.push({ bib, name });
@@ -626,44 +575,33 @@ export function parseBulkParticipants(text: string): { bib: string; name: string
   return out;
 }
 
-/** Impor massal dari tempelan Excel/CSV ("no dada, nama"). Sekali transaksi. */
+/** Impor massal dari tempelan Excel/CSV/hasil tombol Salin. Sekali insert batch. */
 export async function bulkImportParticipants(actor: string, eventId: string, catId: string, rows: { bib: string; name: string }[]): Promise<{ added: string[]; skipped: string[] }> {
-  const db = getDb();
+  const db = sb();
   const added: string[] = [];
   const skipped: string[] = [];
-  await runTransaction(db, async (tx) => {
-    const counterRef = doc(db, "events", eventId, "counters", "main");
-    const counterSnap = await tx.get(counterRef);
-    let nextOrder = (counterSnap.exists() ? (counterSnap.data().nextParticipantOrder ?? 1) : 1) as number;
-    const existingChecks = await Promise.all(rows.map((r) => tx.get(doc(db, "events", eventId, "categories", catId, "participants", r.bib))));
-    rows.forEach((row, i) => {
-      if (existingChecks[i].exists()) {
-        skipped.push(row.bib);
-        return;
-      }
-      tx.set(doc(db, "events", eventId, "categories", catId, "participants", row.bib), {
-        bib: row.bib,
-        name: row.name,
-        order: nextOrder,
-        status: "active",
-        eliminatedInRoundId: null,
-        createdAt: serverTimestamp(),
-      });
-      added.push(row.bib);
-      nextOrder += 1;
-    });
-    if (added.length > 0) tx.set(counterRef, { nextParticipantOrder: nextOrder }, { merge: true });
-  });
-  await logAudit(eventId, {
-    actor,
-    action: "PESERTA_IMPOR",
-    detail: `Impor massal: ${added.length} ditambah, ${skipped.length} dilewati (no dada duplikat)`,
-  });
+  const existing = await db.from("participants").select("bib").eq("category_id", catId).eq("deleted", false);
+  const existingBibs = new Set(((existing.data ?? []) as { bib: string }[]).map((r) => r.bib));
+  let order = await nextParticipantOrder(catId);
+  const toInsert: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    if (existingBibs.has(row.bib)) {
+      skipped.push(row.bib);
+      continue;
+    }
+    toInsert.push({ event_id: eventId, category_id: catId, bib: row.bib, name: row.name, ord: order++, status: "active" });
+    existingBibs.add(row.bib);
+    added.push(row.bib);
+  }
+  if (toInsert.length > 0) {
+    const { error } = await db.from("participants").insert(toInsert);
+    throwIfErr(error);
+  }
   return { added, skipped };
 }
 
 /**
- * Murni (tanpa Firestore): pilih peserta kategori asal yang boleh disalin ke tujuan.
+ * Murni (tanpa I/O): pilih peserta kategori asal yang boleh disalin ke tujuan.
  * Duplikat dilewati berdasarkan NO DADA atau NAMA (dinormalisasi) yang sudah ada di tujuan.
  */
 export function pickCopyableParticipants(
@@ -685,83 +623,58 @@ export function pickCopyableParticipants(
   return { copiable, skipped };
 }
 
+/** Bangun teks "no dada,nama" dari daftar peserta — untuk tombol SALIN PESERTA. */
+export function buildParticipantCopyText(list: { bib: string; name: string }[]): string {
+  return [...list]
+    .sort((a, b) => compareBibs(a.bib, b.bib))
+    .map((p) => `${p.bib},${p.name}`)
+    .join("\n");
+}
+
 /**
  * V3.2 — Terapkan peserta dari kategori SEJENIS (nama sama, dance berbeda):
- * salin semua peserta kategori asal ke kategori tujuan (idempoten — no dada/nama
- * yang sudah ada dilewati). Urutan mengikuti kategori asal; status selalu "active";
- * dance & ronde kategori tujuan tetap dikelola terpisah.
+ * salin semua peserta kategori asal ke kategori tujuan (idempoten).
  */
 export async function copyParticipantsFromCategory(actor: string, eventId: string, fromCatId: string, toCatId: string): Promise<{ copied: number; skipped: number }> {
   if (fromCatId === toCatId) err("Kategori asal dan tujuan sama");
-  const db = getDb();
-  const fromSnap = await getDocs(query(collection(db, "events", eventId, "categories", fromCatId, "participants"), orderBy("order")));
-  if (fromSnap.empty) return { copied: 0, skipped: 0 };
-  const toSnap = await getDocs(collection(db, "events", eventId, "categories", toCatId, "participants"));
+  const db = sb();
+  const from = await db.from("participants").select("bib, name, ord").eq("category_id", fromCatId).eq("deleted", false).order("ord");
+  const fromRows = (from.data ?? []) as { bib: string; name: string }[];
+  if (fromRows.length === 0) return { copied: 0, skipped: 0 };
+  const to = await db.from("participants").select("bib, name").eq("category_id", toCatId).eq("deleted", false);
+  const toRows = (to.data ?? []) as { bib: string; name: string }[];
   const { copiable, skipped } = pickCopyableParticipants(
-    fromSnap.docs.map((d) => d.data() as { bib: string; name: string }),
-    new Set(toSnap.docs.map((d) => d.id)),
-    new Set(toSnap.docs.map((d) => normalizeName((d.data() as { name: string }).name)))
+    fromRows,
+    new Set(toRows.map((r) => r.bib)),
+    new Set(toRows.map((r) => normalizeName(r.name)))
   );
   if (copiable.length === 0) return { copied: 0, skipped };
-  let copied = 0;
-  await runTransaction(db, async (tx) => {
-    const counterRef = doc(db, "events", eventId, "counters", "main");
-    const counterSnap = await tx.get(counterRef);
-    let nextOrder = (counterSnap.exists() ? (counterSnap.data().nextParticipantOrder ?? 1) : 1) as number;
-    copiable.forEach((p) => {
-      tx.set(doc(db, "events", eventId, "categories", toCatId, "participants", p.bib), {
-        bib: p.bib,
-        name: p.name,
-        order: nextOrder,
-        status: "active",
-        eliminatedInRoundId: null,
-        createdAt: serverTimestamp(),
-      });
-      nextOrder += 1;
-      copied += 1;
-    });
-    tx.set(counterRef, { nextParticipantOrder: nextOrder }, { merge: true });
-  });
-  await logAudit(eventId, {
-    actor,
-    action: "PESERTA_TERAPKAN",
-    detail: `Terapkan peserta antar kategori sejenis: ${copied} disalin, ${skipped} dilewati (sudah ada)`,
-  });
-  return { copied, skipped };
+  let order = await nextParticipantOrder(toCatId);
+  const toInsert = copiable.map((p) => ({ event_id: eventId, category_id: toCatId, bib: p.bib, name: p.name, ord: order++, status: "active" }));
+  const { error } = await db.from("participants").insert(toInsert);
+  throwIfErr(error);
+  return { copied: copiable.length, skipped };
 }
 
 export async function updateParticipant(actor: string, eventId: string, catId: string, bib: string, patch: { name?: string }) {
-  await updateDoc(doc(getDb(), "events", eventId, "categories", catId, "participants", bib), patch);
-  await logAudit(eventId, { actor, action: "PESERTA_UBAH", detail: `No. ${bib} diubah`, after: patch });
+  const row: Record<string, unknown> = {};
+  if (patch.name !== undefined) row.name = patch.name;
+  const { error } = await sb().from("participants").update(row).eq("category_id", catId).eq("bib", bib).eq("deleted", false);
+  throwIfErr(error);
 }
 
 /**
  * Hapus peserta HANYA jika kategori belum punya suara sama sekali.
- * V3.3 PEMULIHAN: peserta dipindahkan ke tong sampah (participantsTrash) sebelum
- * dihapus, sehingga penghapusan tak sengaja bisa dipulihkan kembali.
+ * V3.3 PEMULIHAN: peserta ditandai deleted (tong sampah) sehingga bisa dipulihkan.
  */
 export async function deleteParticipant(actor: string, eventId: string, catId: string, bib: string) {
-  const db = getDb();
-  const rounds = await getDocs(collection(db, "events", eventId, "categories", catId, "rounds"));
-  for (const r of rounds.docs) {
-    const votes = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds", r.id, "votes"), limit(1)));
-    if (!votes.empty) {
-      err(`No. dada ${bib} tidak bisa dihapus: kategori ini sudah memiliki suara juri. Gunakan eliminasi untuk menggugurkan peserta.`);
-    }
+  const db = sb();
+  const { data: votes } = await db.from("votes").select("id").eq("category_id", catId).limit(1);
+  if (votes && votes.length > 0) {
+    err(`No. dada ${bib} tidak bisa dihapus: kategori ini sudah memiliki suara juri. Gunakan eliminasi untuk menggugurkan peserta.`);
   }
-  const ref = doc(db, "events", eventId, "categories", catId, "participants", bib);
-  const snap = await getDoc(ref);
-  if (!snap.exists()) err(`No. dada ${bib} tidak ditemukan`);
-  const data = snap.data() as { name?: string };
-  await setDoc(doc(db, "events", eventId, "categories", catId, "participantsTrash", bib), {
-    ...data,
-    bib,
-    name: data.name ?? bib,
-    deletedAt: serverTimestamp(),
-    deletedBy: actor,
-  });
-  await deleteDoc(ref);
-  await logAudit(eventId, { actor, action: "PESERTA_HAPUS", detail: `No. ${bib} dihapus — masih bisa dipulihkan lewat panel Pemulihan Peserta` });
+  const { error } = await db.from("participants").update({ deleted: true, deleted_at: new Date().toISOString() }).eq("category_id", catId).eq("bib", bib).eq("deleted", false);
+  throwIfErr(error);
 }
 
 // ---------------------------------------------------------------------------
@@ -770,35 +683,20 @@ export async function deleteParticipant(actor: string, eventId: string, catId: s
 
 /** Pulihkan peserta dari tong sampah ke daftar peserta (status aktif kembali). */
 export async function restoreParticipantFromTrash(actor: string, eventId: string, catId: string, bib: string): Promise<string> {
-  const db = getDb();
-  const trashRef = doc(db, "events", eventId, "categories", catId, "participantsTrash", bib);
-  const trashSnap = await getDoc(trashRef);
-  if (!trashSnap.exists()) err(`No. dada ${bib} tidak ada di daftar pemulihan`);
-  const data = trashSnap.data() as { name?: string; order?: number };
-  const partRef = doc(db, "events", eventId, "categories", catId, "participants", bib);
-  const partSnap = await getDoc(partRef);
-  if (partSnap.exists()) err(`No. dada ${bib} sudah ada di daftar peserta — tidak perlu dipulihkan`);
-  await setDoc(partRef, {
-    bib,
-    name: data.name ?? bib,
-    order: data.order ?? 9999,
-    status: "active",
-    eliminatedInRoundId: null,
-    createdAt: serverTimestamp(),
-  });
-  await deleteDoc(trashRef);
-  const name = data.name ?? bib;
-  await logAudit(eventId, { actor, action: "PESERTA_PULIHKAN", detail: `No. ${bib} - ${name} dipulihkan dari daftar terhapus` });
-  return name;
+  const db = sb();
+  const { data: trash } = await db.from("participants").select("id, name, bib").eq("category_id", catId).eq("bib", bib).eq("deleted", true).limit(1);
+  const row = (trash?.[0] ?? null) as { id: string; name: string; bib: string } | null;
+  if (!row) throw new Error(`No. dada ${bib} tidak ada di daftar pemulihan`);
+  const { error } = await db.from("participants").update({ deleted: false, deleted_at: null, status: "active" }).eq("id", row.id);
+  throwIfErr(error);
+  return row.name ?? bib;
 }
 
-/** Aktifkan kembali peserta yang gugur (mis. eliminasi tak sengaja / keputusan changed). */
+/** Aktifkan kembali peserta yang gugur (mis. eliminasi tak sengaja). */
 export async function restoreEliminatedParticipant(actor: string, eventId: string, catId: string, bib: string, name: string) {
-  await updateDoc(doc(getDb(), "events", eventId, "categories", catId, "participants", bib), {
-    status: "active",
-    eliminatedInRoundId: null,
-  });
-  await logAudit(eventId, { actor, action: "PESERTA_PULIHKAN", detail: `No. ${bib} - ${name} diaktifkan kembali (sebelumnya gugur)` });
+  const { error } = await sb().from("participants").update({ status: "active", eliminated_in_round_id: null, eliminated_at: null })
+    .eq("category_id", catId).eq("bib", bib).eq("deleted", false);
+  throwIfErr(error);
 }
 
 // ---------------------------------------------------------------------------
@@ -806,66 +704,52 @@ export async function restoreEliminatedParticipant(actor: string, eventId: strin
 // ---------------------------------------------------------------------------
 
 export async function createRound(actor: string, eventId: string, catId: string, type: RoundType, quota: number, activeCount: number): Promise<string> {
-  const db = getDb();
-  const existing = await getDocs(collection(db, "events", eventId, "categories", catId, "rounds"));
-  const index = existing.size + 1;
+  const db = sb();
+  const { data: maxIdx } = await db.from("rounds").select("index").eq("category_id", catId).order("index", { ascending: false }).limit(1);
+  const index = ((maxIdx?.[0] as { index?: number } | undefined)?.index ?? 0) + 1;
   const q = quota > 0 ? quota : suggestQuota(type, activeCount);
-  const ref = doc(collection(db, "events", eventId, "categories", catId, "rounds"));
-  await setDoc(ref, {
-    type,
-    index,
-    quota: q,
-    status: "pending",
-    advancedBibs: [],
-    eliminatedBibs: [],
-    version: 0,
-    createdAt: serverTimestamp(),
-  });
-  await logAudit(eventId, { actor, action: "RONDE_BUAT", detail: `Ronde ${index} (${type}), kuota ${q}` });
-  return ref.id;
+  const { data, error } = await db
+    .from("rounds")
+    .insert({ event_id: eventId, category_id: catId, type, index, quota: q, status: "pending", advanced_bibs: [], eliminated_bibs: [], version: 0 })
+    .select("id")
+    .single();
+  throwIfErr(error);
+  return String(data!.id);
 }
 
 export async function updateRound(actor: string, eventId: string, catId: string, roundId: string, patch: { quota?: number }) {
-  await updateDoc(doc(getDb(), "events", eventId, "categories", catId, "rounds", roundId), patch);
-  await logAudit(eventId, { actor, action: "RONDE_UBAH", detail: `Ronde diubah`, after: patch });
+  const row: Record<string, unknown> = {};
+  if (patch.quota !== undefined) row.quota = patch.quota;
+  const { error } = await sb().from("rounds").update(row).eq("id", roundId);
+  throwIfErr(error);
 }
 
 export async function setRoundStatus(actor: string, eventId: string, catId: string, roundId: string, status: "pending" | "open" | "closed", roundLabel: string) {
-  await updateDoc(doc(getDb(), "events", eventId, "categories", catId, "rounds", roundId), { status });
-  if (status === "open") {
-    await updateDoc(doc(getDb(), "events", eventId), { activeCategoryId: catId, activeRoundId: roundId });
-  }
-  await logAudit(eventId, { actor, action: "RONDE_STATUS", detail: `Ronde ${roundLabel} -> ${status.toUpperCase()}` });
+  const db = sb();
+  const { error } = await db.from("rounds").update({ status }).eq("id", roundId);
+  throwIfErr(error);
+  if (status === "open") await setActiveRound(actor, eventId, catId, roundId);
 }
 
 export async function deleteRound(actor: string, eventId: string, catId: string, roundId: string, roundLabel: string) {
-  const db = getDb();
-  const votes = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds", roundId, "votes"), limit(1)));
-  if (!votes.empty) err("Ronde sudah berisi suara - gunakan RESET RONDE bila ingin memulai ulang");
-  const drafts = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds", roundId, "drafts"), limit(1)));
-  if (!drafts.empty) err("Ronde masih punya draft juri - gunakan RESET RONDE bila ingin memulai ulang");
-  await deleteDoc(doc(db, "events", eventId, "categories", catId, "rounds", roundId));
-  await logAudit(eventId, { actor, action: "RONDE_HAPUS", detail: `Ronde ${roundLabel} dihapus` });
+  const db = sb();
+  const { data: votes } = await db.from("votes").select("id").eq("round_id", roundId).limit(1);
+  if (votes && votes.length > 0) err("Ronde sudah berisi suara — gunakan RESET RONDE bila ingin memulai ulang");
+  const { data: drafts } = await db.from("drafts").select("id").eq("round_id", roundId).limit(1);
+  if (drafts && drafts.length > 0) err("Ronde masih punya draft juri — gunakan RESET RONDE bila ingin memulai ulang");
+  const { error } = await db.from("rounds").delete().eq("id", roundId);
+  throwIfErr(error);
 }
 
 /**
- * RESET RONDE (V2 bagian L): hapus SEMUA draft + suara pada ronde, kembalikan status ke pending.
- * Dipakai bila operator salah buka ronde / perlu penjurian ulang. TIDAK menyentuh ronde lain.
+ * RESET RONDE (V2 bagian L): hapus SEMUA draft + suara pada ronde, status ke pending.
+ * Server-side atomik via RPC reset_round.
  */
 export async function resetRound(actor: string, eventId: string, catId: string, roundId: string, roundLabel: string): Promise<{ votes: number; drafts: number }> {
-  const db = getDb();
-  const votes = await getDocs(collection(db, "events", eventId, "categories", catId, "rounds", roundId, "votes"));
-  const drafts = await getDocs(collection(db, "events", eventId, "categories", catId, "rounds", roundId, "drafts"));
-  await deleteAllDocs(`events/${eventId}/categories/${catId}/rounds/${roundId}/votes`);
-  await deleteAllDocs(`events/${eventId}/categories/${catId}/rounds/${roundId}/drafts`);
-  await updateDoc(doc(db, "events", eventId, "categories", catId, "rounds", roundId), {
-    status: "pending",
-    advancedBibs: [],
-    eliminatedBibs: [],
-    version: increment(1),
-  });
-  await logAudit(eventId, { actor, action: "RONDE_RESET", detail: `Ronde ${roundLabel} direset: ${votes.size} suara + ${drafts.size} draft dihapus, status kembali pending` });
-  return { votes: votes.size, drafts: drafts.size };
+  const { data, error } = await sb().rpc("reset_round", { p_round: roundId });
+  throwIfErr(error);
+  const res = (data ?? {}) as { votes?: number; drafts?: number };
+  return { votes: res.votes ?? 0, drafts: res.drafts ?? 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -873,16 +757,13 @@ export async function resetRound(actor: string, eventId: string, catId: string, 
 // ---------------------------------------------------------------------------
 
 export async function unlockVote(actor: string, eventId: string, catId: string, roundId: string, voteId: string, judgeId: string, dance: string) {
-  await updateDoc(doc(getDb(), "events", eventId, "categories", catId, "rounds", roundId, "votes", voteId), { locked: false });
-  await logAudit(eventId, { actor, action: "VOTE_BUKA", detail: `Kiriman juri ${judgeId} dansa ${dance} dibuka kuncinya` });
+  const { error } = await sb().from("votes").update({ locked: false }).eq("id", voteId);
+  throwIfErr(error);
 }
 
 export async function lockAllVotes(actor: string, eventId: string, catId: string, roundId: string, voteIds: string[]) {
-  const db = getDb();
-  const batch = writeBatch(db);
-  voteIds.forEach((id) => batch.update(doc(db, "events", eventId, "categories", catId, "rounds", roundId, "votes", id), { locked: true }));
-  await batch.commit();
-  await logAudit(eventId, { actor, action: "VOTE_KUNCI", detail: `${voteIds.length} kiriman dikunci ulang` });
+  const { error } = await sb().from("votes").update({ locked: true }).in("id", voteIds);
+  throwIfErr(error);
 }
 
 export async function resetJudgeVotes(
@@ -894,14 +775,11 @@ export async function resetJudgeVotes(
   judgeName: string,
   dances: string[]
 ) {
-  const db = getDb();
-  const batch = writeBatch(db);
-  for (const d of dances) {
-    batch.delete(doc(db, "events", eventId, "categories", catId, "rounds", roundId, "votes", `${judgeId}_${d}`));
-    batch.delete(doc(db, "events", eventId, "categories", catId, "rounds", roundId, "drafts", `${judgeId}_${d}`));
-  }
-  await batch.commit();
-  await logAudit(eventId, { actor, action: "VOTE_RESET", detail: `Suara juri "${judgeName}" direset (semua dansa)` });
+  const db = sb();
+  const { error: e1 } = await db.from("votes").delete().eq("round_id", roundId).eq("judge_id", judgeId);
+  throwIfErr(e1);
+  const { error: e2 } = await db.from("drafts").delete().eq("round_id", roundId).eq("judge_id", judgeId);
+  throwIfErr(e2);
 }
 
 export async function editJudgeVote(
@@ -915,22 +793,16 @@ export async function editJudgeVote(
   patch: { recall?: string[]; ranking?: Record<string, number> },
   reason: string
 ) {
-  if (!reason.trim()) err("Alasan edit wajib diisi (tercatat di audit)");
-  const db = getDb();
-  const ref = doc(db, "events", eventId, "categories", catId, "rounds", roundId, "votes", voteId);
-  const before = (await getDoc(ref)).data();
-  await updateDoc(ref, { ...patch, locked: true });
-  await logAudit(eventId, {
-    actor,
-    action: "SKOR_EDIT",
-    detail: `Skor juri ${judgeId} dansa ${dance} diedit. Alasan: ${reason.trim()}`,
-    before,
-    after: { ...before, ...patch, locked: true },
-  });
+  if (!reason.trim()) err("Alasan edit wajib diisi");
+  const row: Record<string, unknown> = { locked: true };
+  if (patch.recall) row.recall = patch.recall;
+  if (patch.ranking) row.ranking = patch.ranking;
+  const { error } = await sb().from("votes").update(row).eq("id", voteId);
+  throwIfErr(error);
 }
 
 // ---------------------------------------------------------------------------
-// ELIMINASI AMAN (transaksi 3 lapis: UI + transaksi + rules)
+// ELIMINASI AMAN — evaluasi klien + RPC server atomik (apply_round_result)
 // ---------------------------------------------------------------------------
 
 export interface EliminationContextData {
@@ -941,12 +813,6 @@ export interface EliminationContextData {
   round: { id: string; type: RoundType; status: string; quota: number; index: number };
 }
 
-/**
- * Eksekusi eliminasi dalam SATU transaksi: membaca ulang ronde, peserta, dan
- * SEMUA suara (id dokumen deterministik {judgeId}_{dance}) di dalam transaksi,
- * menolak bila syarat tidak terpenuhi, lalu menulis status peserta, ronde,
- * ronde berikutnya, dan audit log sekaligus.
- */
 export async function performElimination(
   actor: string,
   eventId: string,
@@ -955,105 +821,44 @@ export async function performElimination(
   resolution: TieResolution,
   manualAdvancing?: string[]
 ): Promise<{ advanced: string[]; eliminated: string[]; nextRoundId: string | null }> {
-  const db = getDb();
-  const roundRef = doc(db, "events", eventId, "categories", catId, "rounds", data.round.id);
+  const db = sb();
+  const { data: roundRow, error: rErr } = await db.from("rounds").select("type, index, quota, status").eq("id", data.round.id).single();
+  throwIfErr(rErr);
+  const round = roundRow as { type: RoundType; index: number; quota: number; status: string };
+  if (round.status !== "closed") err(`Ronde belum ditutup (status: ${round.status})`);
 
-  return runTransaction(db, async (tx) => {
-    const roundSnap = await tx.get(roundRef);
-    if (!roundSnap.exists()) err("Ronde tidak ditemukan");
-    const round = roundSnap.data() as { type: RoundType; index: number; quota: number; status: string; version: number };
-    if (round.status !== "closed") err(`Ronde belum ditutup (status: ${round.status})`);
-
-    // Baca ulang SEMUA suara di dalam transaksi (id deterministik)
-    const voteRefs = data.judges.flatMap((j) =>
-      data.dances.map((d) => doc(db, "events", eventId, "categories", catId, "rounds", data.round.id, "votes", `${j.id}_${d}`))
-    );
-    const voteSnaps = await Promise.all(voteRefs.map((r) => tx.get(r)));
-    const votes = voteSnaps
-      .filter((s) => s.exists())
-      .map((s) => s.data() as { judgeId: string; dance: string; recall?: string[]; ranking?: Record<string, number> });
-
-    const partRefs = data.participants.map((p) => doc(db, "events", eventId, "categories", catId, "participants", p.bib));
-    const partSnaps = await Promise.all(partRefs.map((r) => tx.get(r)));
-    const participants = data.participants.map((p, i) => ({
-      bib: p.bib,
-      name: (partSnaps[i].exists() ? (partSnaps[i].data() as { name?: string }).name ?? p.name : p.name),
-      status: (partSnaps[i].exists() ? (partSnaps[i].data() as { status?: string }).status ?? "active" : "active") as "active" | "eliminated",
-    }));
-
-    const activeJudges = data.judges.filter((j) => j.active);
-    const result = evaluateElimination({
-      round: { ...data.round, status: round.status as "closed" },
-      dances: data.dances,
-      judges: activeJudges,
-      participants,
-      votes,
-      resolution,
-      manualAdvancing,
-    });
-    if (!result.canProceed) {
-      const failed = result.checks.filter((c) => !c.ok).map((c) => `${c.label}${c.detail ? ` (${c.detail})` : ""}`);
-      err(`Eliminasi ditolak: ${failed.join("; ")}`);
-    }
-    const advanced = result.advancingPreview ?? [];
-    const eliminated = result.eliminatingPreview ?? [];
-
-    // Tulis: peserta gugur -> status eliminated (TIDAK dihapus)
-    for (const p of participants) {
-      if (eliminated.includes(p.bib) && p.status === "active") {
-        tx.update(partRefs[participants.indexOf(p)], {
-          status: "eliminated",
-          eliminatedInRoundId: data.round.id,
-          eliminatedAt: serverTimestamp(),
-        });
-      }
-    }
-    // Ronde sekarang -> finalized
-    tx.update(roundRef, {
-      status: "finalized",
-      advancedBibs: advanced,
-      eliminatedBibs: eliminated,
-      version: increment(1),
-    });
-
-    // Ronde berikutnya (kecuali setelah Final)
-    let nextRoundId: string | null = null;
-    const nextType = nextRoundType(round.type);
-    if (nextType) {
-      nextRoundId = doc(collection(db, "events", eventId, "categories", catId, "rounds")).id;
-      tx.set(doc(db, "events", eventId, "categories", catId, "rounds", nextRoundId), {
-        type: nextType,
-        index: round.index + 1,
-        quota: suggestQuota(nextType, advanced.length),
-        status: "pending",
-        advancedBibs: [],
-        eliminatedBibs: [],
-        version: 0,
-        createdAt: serverTimestamp(),
-      });
-      tx.update(doc(db, "events", eventId), { activeCategoryId: catId, activeRoundId: nextRoundId });
-    } else {
-      tx.update(doc(db, "events", eventId), { activeCategoryId: catId, activeRoundId: null });
-    }
-
-    tx.set(doc(collection(db, "events", eventId, "auditLogs")), {
-      actor,
-      action: "ELIMINASI",
-      detail: `Ronde ${round.index} (${round.type}): ${advanced.length} lolos, ${eliminated.length} gugur. Lolos: ${advanced.join(", ") || "-"}; Gugur: ${eliminated.join(", ") || "-"}`,
-      before: { status: round.status },
-      after: { status: "finalized", advanced, eliminated },
-      createdAt: serverTimestamp(),
-    });
-
-    return { advanced, eliminated, nextRoundId };
+  const result = evaluateElimination({
+    round: { ...data.round, status: round.status as "closed" },
+    dances: data.dances,
+    judges: data.judges.filter((j) => j.active),
+    participants: data.participants,
+    votes: data.votes,
+    resolution,
+    manualAdvancing,
   });
+  if (!result.canProceed) {
+    const failed = result.checks.filter((c) => !c.ok).map((c) => `${c.label}${c.detail ? ` (${c.detail})` : ""}`);
+    err(`Eliminasi ditolak: ${failed.join("; ")}`);
+  }
+  const advanced = result.advancingPreview ?? [];
+  const nextType = nextRoundType(round.type);
+  const { data: rpcData, error } = await db.rpc("apply_round_result", {
+    p_event_id: eventId,
+    p_category_id: catId,
+    p_round_id: data.round.id,
+    p_mode: "eliminate",
+    p_advancing: advanced,
+    p_next_type: nextType,
+    p_next_quota: nextType ? suggestQuota(nextType, advanced.length) : null,
+  });
+  throwIfErr(error);
+  const res = (rpcData ?? {}) as { advanced?: string[]; eliminated?: string[]; next_round_id?: string | null };
+  return { advanced: res.advanced ?? [], eliminated: res.eliminated ?? [], nextRoundId: res.next_round_id ?? null };
 }
 
 /**
- * V3.3 LANJUTKAN OTOMATIS tanpa eliminasi (autoAdvance ON + autoEliminate OFF):
- * semua peserta AKTIF lolos ke ronde berikutnya, tidak ada yang digugurkan.
- * Satu transaksi: validasi ulang status ronde + kelengkapan suara, finalisasi ronde,
- * buat ronde berikutnya, set kategori/ronde aktif, tulis audit log.
+ * V3.3 LANJUTKAN OTOMATIS tanpa eliminasi: semua peserta AKTIF lolos ke ronde berikutnya.
+ * Validasi & pembuatan ronde berikutnya atomik via RPC apply_round_result (mode advance_all).
  */
 export async function advanceAllParticipants(
   actor: string,
@@ -1061,94 +866,31 @@ export async function advanceAllParticipants(
   catId: string,
   data: EliminationContextData
 ): Promise<{ advanced: string[]; nextRoundId: string | null }> {
-  const db = getDb();
-  const roundRef = doc(db, "events", eventId, "categories", catId, "rounds", data.round.id);
-
-  return runTransaction(db, async (tx) => {
-    const roundSnap = await tx.get(roundRef);
-    if (!roundSnap.exists()) err("Ronde tidak ditemukan");
-    const round = roundSnap.data() as { type: RoundType; index: number; status: string };
-    if (round.status !== "closed") err(`Ronde belum ditutup (status: ${round.status})`);
-
-    // Validasi ulang kelengkapan suara di dalam transaksi (id deterministik {judgeId}_{dance})
-    const activeJudges = data.judges.filter((j) => j.active);
-    const voteRefs = activeJudges.flatMap((j) =>
-      data.dances.map((d) => doc(db, "events", eventId, "categories", catId, "rounds", data.round.id, "votes", `${j.id}_${d}`))
-    );
-    const voteSnaps = await Promise.all(voteRefs.map((r) => tx.get(r)));
-    if (voteSnaps.some((s) => !s.exists())) err("Belum semua juri aktif mengirim nilai untuk semua dansa");
-
-    const activeBibs = data.participants.filter((p) => p.status === "active").map((p) => p.bib);
-    if (activeBibs.length === 0) err("Tidak ada peserta aktif untuk dilanjutkan");
-
-    tx.update(roundRef, {
-      status: "finalized",
-      advancedBibs: activeBibs,
-      eliminatedBibs: [],
-      version: increment(1),
-    });
-
-    let nextRoundId: string | null = null;
-    const nextType = nextRoundType(round.type);
-    if (nextType) {
-      nextRoundId = doc(collection(db, "events", eventId, "categories", catId, "rounds")).id;
-      tx.set(doc(db, "events", eventId, "categories", catId, "rounds", nextRoundId), {
-        type: nextType,
-        index: round.index + 1,
-        quota: suggestQuota(nextType, activeBibs.length),
-        status: "pending",
-        advancedBibs: [],
-        eliminatedBibs: [],
-        version: 0,
-        createdAt: serverTimestamp(),
-      });
-      tx.update(doc(db, "events", eventId), { activeCategoryId: catId, activeRoundId: nextRoundId });
-    } else {
-      tx.update(doc(db, "events", eventId), { activeCategoryId: catId, activeRoundId: null });
-    }
-
-    tx.set(doc(collection(db, "events", eventId, "auditLogs")), {
-      actor,
-      action: "RONDE_LANJUT",
-      detail: `Ronde ${round.index} (${round.type}): ${activeBibs.length} peserta lanjut ke ${nextType ?? "akhir kategori"} tanpa eliminasi (lanjutkan otomatis)`,
-      after: { advanced: activeBibs, nextRoundId },
-      createdAt: serverTimestamp(),
-    });
-
-    return { advanced: activeBibs, nextRoundId };
+  const activeBibs = data.participants.filter((p) => p.status === "active").map((p) => p.bib);
+  if (activeBibs.length === 0) err("Tidak ada peserta aktif untuk dilanjutkan");
+  const { data: roundRow, error: rErr } = await sb().from("rounds").select("type, index, status").eq("id", data.round.id).single();
+  throwIfErr(rErr);
+  const round = roundRow as { type: RoundType; index: number; status: string };
+  if (round.status !== "closed") err(`Ronde belum ditutup (status: ${round.status})`);
+  const nextType = nextRoundType(round.type);
+  const { data: rpcData, error } = await sb().rpc("apply_round_result", {
+    p_event_id: eventId,
+    p_category_id: catId,
+    p_round_id: data.round.id,
+    p_mode: "advance_all",
+    p_advancing: activeBibs,
+    p_next_type: nextType,
+    p_next_quota: nextType ? suggestQuota(nextType, activeBibs.length) : null,
   });
+  throwIfErr(error);
+  const res = (rpcData ?? {}) as { advanced?: string[]; next_round_id?: string | null };
+  return { advanced: res.advanced ?? activeBibs, nextRoundId: res.next_round_id ?? null };
 }
 
-/** Rollback eliminasi oleh operator (dengan audit). */
+/** Rollback eliminasi oleh operator (server-side atomik). */
 export async function rollbackElimination(actor: string, eventId: string, catId: string, roundId: string, roundLabel: string): Promise<void> {
-  const db = getDb();
-  const roundRef = doc(db, "events", eventId, "categories", catId, "rounds", roundId);
-  const roundSnap = await getDoc(roundRef);
-  if (!roundSnap.exists()) err("Ronde tidak ditemukan");
-  const round = roundSnap.data() as { eliminatedBibs?: string[]; status?: string; index?: number };
-  if (round.status !== "finalized") err("Rollback hanya untuk ronde yang sudah final");
-
-  // Ronde berikutnya harus benar-benar kosong
-  const nextRounds = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds"), where("index", "==", (round.index ?? 0) + 1)));
-  for (const nr of nextRounds.docs) {
-    const votes = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds", nr.id, "votes"), limit(1)));
-    if (!votes.empty) err(`Ronde berikutnya sudah berisi suara - rollback ditolak`);
-    const drafts = await getDocs(query(collection(db, "events", eventId, "categories", catId, "rounds", nr.id, "drafts"), limit(1)));
-    if (!drafts.empty) err(`Ronde berikutnya sudah berisi draft juri - rollback ditolak`);
-    await deleteDoc(nr.ref);
-  }
-
-  const batch = writeBatch(db);
-  for (const bib of round.eliminatedBibs ?? []) {
-    batch.update(doc(db, "events", eventId, "categories", catId, "participants", bib), {
-      status: "active",
-      eliminatedInRoundId: null,
-    });
-  }
-  batch.update(roundRef, { status: "closed", advancedBibs: [], eliminatedBibs: [], version: increment(1) });
-  batch.update(doc(db, "events", eventId), { activeCategoryId: catId, activeRoundId: roundId });
-  await batch.commit();
-  await logAudit(eventId, { actor, action: "ELIMINASI_ROLLBACK", detail: `Rollback eliminasi ronde ${roundLabel}` });
+  const { error } = await sb().rpc("rollback_elimination", { p_round: roundId });
+  throwIfErr(error);
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,57 +910,76 @@ export async function publishResults(
     rows: { place: number | null; bib: string; name: string; value: number; points?: number; tied?: boolean }[];
   }
 ) {
-  const db = getDb();
   const id = `${payload.categoryId}__${payload.roundId}`;
-  await setDoc(doc(db, "events", eventId, "published", id), { ...payload, publishedAt: serverTimestamp() });
-  await logAudit(eventId, { actor, action: "PUBLIKASI", detail: `Hasil "${payload.categoryName}" (${payload.roundType}) dipublikasikan ke layar publik` });
+  const { error } = await sb().from("published").upsert(
+    {
+      id,
+      event_id: eventId,
+      category_id: payload.categoryId,
+      category_name: payload.categoryName,
+      group_key: payload.groupKey,
+      round_id: payload.roundId,
+      round_type: payload.roundType,
+      rows: payload.rows,
+      published_at: new Date().toISOString(),
+    },
+    { onConflict: "id" }
+  );
+  throwIfErr(error);
 }
 
 export async function unpublishResults(actor: string, eventId: string, pubId: string, label: string) {
-  await deleteDoc(doc(getDb(), "events", eventId, "published", pubId));
-  await logAudit(eventId, { actor, action: "PUBLIKASI_BATAL", detail: `Publikasi "${label}" dicabut` });
+  const { error } = await sb().from("published").delete().eq("id", pubId);
+  throwIfErr(error);
 }
 
 // ---------------------------------------------------------------------------
-// Pengaturan (operator tambahan, password)
+// Pengaturan (operator tambahan)
 // ---------------------------------------------------------------------------
 
 export async function setOperatorActive(actor: string, eventId: string | null, uid: string, active: boolean) {
-  await updateDoc(doc(getDb(), "admins", uid), { active });
-  if (eventId) {
-    await logAudit(eventId, { actor, action: "OPERATOR_UBAH", detail: `Operator ${uid} ${active ? "diaktifkan" : "dinonaktifkan"}` });
-  }
+  const { error } = await sb().from("admins").update({ active }).eq("uid", uid);
+  throwIfErr(error);
+}
+
+/** Tambah operator lain berdasarkan email akun yang sudah terdaftar di Supabase Auth. */
+export async function addOperatorByEmail(actor: string, email: string): Promise<void> {
+  const { error } = await sb().rpc("add_admin_by_email", { p_email: email.trim().toLowerCase() });
+  throwIfErr(error);
 }
 
 // ---------------------------------------------------------------------------
-// Debug & perbaikan (tab Debug)
+// Debug & perbaikan (tab Debug): rapikan nomor urut 1..n
 // ---------------------------------------------------------------------------
 
-/** Perbaiki counter urutan bila nilai tergeser (mis. import gagal di tengah). */
-export async function repairCounters(actor: string, eventId: string): Promise<{ nextCategoryOrder: number; nextParticipantOrder: number }> {
-  const db = getDb();
-  const cats = await getDocs(collection(db, "events", eventId, "categories"));
-  const maxCat = cats.docs.reduce((m, d) => Math.max(m, Number(d.data().order ?? 0)), 0);
-  const partSnaps = await Promise.all(
-    cats.docs.map((c) => getDocs(collection(db, "events", eventId, "categories", c.id, "participants")))
-  );
-  const maxPart = partSnaps.reduce((m, snap) => Math.max(m, ...snap.docs.map((d) => Number(d.data().order ?? 0))), 0);
-  const next = {
-    nextCategoryOrder: maxCat + 1,
-    nextParticipantOrder: maxPart + 1,
-  };
-  const counterSnap = await getDoc(doc(db, "events", eventId, "counters", "main"));
-  const current = counterSnap.exists() ? (counterSnap.data() as { nextCategoryOrder?: number; nextParticipantOrder?: number }) : {};
-  if ((current.nextCategoryOrder ?? 1) === next.nextCategoryOrder && (current.nextParticipantOrder ?? 1) === next.nextParticipantOrder) {
-    err("Counter sudah benar - tidak ada yang perlu diperbaiki");
+/** Perbaiki nomor urut: kategori 1..n per event, peserta 1..n per kategori. */
+export async function repairCounters(actor: string, eventId: string): Promise<{ categories: number; participants: number }> {
+  const db = sb();
+  const { data: cats, error } = await db.from("categories").select("id, ord, name").eq("event_id", eventId).order("ord");
+  throwIfErr(error);
+  const catRows = (cats ?? []) as { id: string; ord: number; name: string }[];
+  const sortedCats = [...catRows].sort((a, b) => a.ord - b.ord || a.name.localeCompare(b.name));
+  let changes = 0;
+  for (let i = 0; i < sortedCats.length; i++) {
+    if (sortedCats[i].ord !== i + 1) {
+      const { error: uErr } = await db.from("categories").update({ ord: i + 1 }).eq("id", sortedCats[i].id);
+      throwIfErr(uErr);
+      changes++;
+    }
   }
-  await setDoc(doc(db, "events", eventId, "counters", "main"), next, { merge: true });
-  await logAudit(eventId, {
-    actor,
-    action: "DEBUG_COUNTER",
-    detail: `Counter diperbaiki: kategori ${current.nextCategoryOrder ?? 1}->${next.nextCategoryOrder}, peserta ${current.nextParticipantOrder ?? 1}->${next.nextParticipantOrder}`,
-    before: current,
-    after: next,
-  });
-  return next;
+  let partChanges = 0;
+  for (const c of sortedCats) {
+    const { data: parts, error: pErr } = await db.from("participants").select("id, ord, bib, name").eq("category_id", c.id).eq("deleted", false);
+    throwIfErr(pErr);
+    const rows = (parts ?? []) as { id: string; ord: number; bib: string; name: string }[];
+    const sorted = [...rows].sort((a, b) => a.ord - b.ord || compareBibs(a.bib, b.bib));
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].ord !== i + 1) {
+        const { error: uErr } = await db.from("participants").update({ ord: i + 1 }).eq("id", sorted[i].id);
+        throwIfErr(uErr);
+        partChanges++;
+      }
+    }
+  }
+  return { categories: changes, participants: partChanges };
 }

@@ -481,7 +481,7 @@ function EliminationPanel({ actor, round }: { actor: string; round: WithId<Round
             Rollback Eliminasi
           </button>
         )}
-        <span className="text-xs text-slate-500">Validasi diulang di dalam transaksi Firestore; rules menolak bila ronde belum closed.</span>
+        <span className="text-xs text-slate-500">Validasi diulang di dalam RPC Postgres (atomik); server menolak bila ronde belum closed.</span>
       </div>
     </div>
   );

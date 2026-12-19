@@ -1,29 +1,24 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { collection, doc, onSnapshot, updateDoc } from "firebase/firestore";
-import {
-  EmailAuthProvider,
-  createUserWithEmailAndPassword,
-  getAuth,
-  reauthenticateWithCredential,
-  signOut as secondarySignOut,
-  updatePassword,
-} from "firebase/auth";
-import { deleteApp } from "firebase/app";
-import { getSecondaryApp, getAuthClient, getDb, isClient } from "@/lib/firebase";
-import { setOperatorActive, updateEvent } from "@/lib/operatorActions";
+/**
+ * Pengaturan — SUPABASE v4.0.
+ * - Ganti password akun operator ini (Supabase Auth updateUser).
+ * - Kelola daftar operator (admins): tambah via email akun yang SUDAH terdaftar
+ *   (akun dibuat lewat halaman login operator → tombol daftar), aktif/nonaktif.
+ * - Tabel poin final + tautan layar publik.
+ */
+import { useEffect, useState } from "react";
+import { sb, sbErrorText } from "@/lib/supabase";
+import { addOperatorByEmail, setOperatorActive, updateEvent } from "@/lib/operatorActions";
 import { copyToClipboard } from "@/lib/csv";
 import { useEventData } from "@/lib/eventContext";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { friendlyError } from "@/lib/errors";
-import type { WithId } from "@/lib/types";
 
 interface AdminRow {
-  id: string;
-  email?: string;
-  role?: string;
+  uid: string;
+  email?: string | null;
   active?: boolean;
 }
 
@@ -39,12 +34,15 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
   const [newPass2, setNewPass2] = useState("");
   const [points, setPoints] = useState<number[]>([7, 5, 4, 3, 2, 1]);
 
+  const fetchAdmins = async () => {
+    const { data, error } = await sb().from("admins").select("uid, email, active").order("created_at");
+    if (error) return toast("error", sbErrorText(error));
+    setAdmins((data ?? []) as AdminRow[]);
+  };
+
   useEffect(() => {
-    if (!isClient) return;
-    const unsub = onSnapshot(collection(getDb(), "admins"), (snap) => {
-      setAdmins(snap.docs.map((d) => ({ id: d.id, ...(d.data() as object) })) as AdminRow[]);
-    });
-    return unsub;
+    void fetchAdmins();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -55,40 +53,50 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
     if (newPass !== newPass2) return toast("error", "Konfirmasi password tidak sama");
     if (newPass.length < 6) return toast("error", "Password minimal 6 karakter");
     try {
-      const user = getAuthClient().currentUser;
-      if (!user?.email) throw new Error("Sesi tidak ditemukan");
-      const cred = EmailAuthProvider.credential(user.email, curPass);
-      await reauthenticateWithCredential(user, cred);
-      await updatePassword(user, newPass);
+      const { data, error } = await sb().auth.getUser();
+      if (error || !data.user) throw new Error("Sesi tidak ditemukan");
+      // Verifikasi ringan: password lama dipakai untuk login ulang tanpa menggeser sesi
+      const { error: vErr } = await sb().auth.signInWithPassword({
+        email: data.user.email ?? "",
+        password: curPass,
+      });
+      if (vErr) throw new Error("Password lama salah");
+      const { error: uErr } = await sb().auth.updateUser({ password: newPass });
+      if (uErr) throw new Error(uErr.message);
       setCurPass("");
       setNewPass("");
       setNewPass2("");
       toast("success", "Password operator diganti");
     } catch (e) {
-      const code = (e as { code?: string }).code ?? "";
-      toast("error", code.includes("invalid-credential") ? "Password lama salah" : `Gagal: ${code || (e as Error).message}`);
+      toast("error", (e as Error).message);
     }
   };
 
   const doAddOperator = async () => {
-    if (!newEmail.trim() || newPass.length < 6) return toast("warn", "Isi email dan password (min 6 karakter)");
+    if (!newEmail.trim()) return toast("warn", "Isi email akun yang sudah terdaftar");
     try {
-      const sec = getSecondaryApp();
-      const secAuth = getAuth(sec);
-      const cred = await createUserWithEmailAndPassword(secAuth, newEmail.trim(), newPass);
-      await updateDoc(doc(getDb(), "admins", cred.user.uid), {
-        email: newEmail.trim(),
-        role: "operator",
-        active: true,
-      });
-      await secondarySignOut(secAuth);
-      await deleteApp(sec);
+      await addOperatorByEmail(actor, newEmail);
       setNewEmail("");
-      setNewPass("");
-      toast("success", "Operator baru dibuat");
+      toast("success", "Operator ditambahkan");
+      await fetchAdmins();
     } catch (e) {
-      const code = (e as { code?: string }).code ?? "";
-      toast("error", code.includes("email-already-in-use") ? "Email sudah terdaftar" : `Gagal: ${code || (e as Error).message}`);
+      toast("error", friendlyError(e));
+    }
+  };
+
+  const doToggleOperator = async (a: AdminRow) => {
+    const ok = await modal.confirm({
+      title: a.active ? "Nonaktifkan operator?" : "Aktifkan operator?",
+      message: `${a.email ?? a.uid} ${a.active ? "tidak bisa masuk sampai diaktifkan lagi." : "bisa masuk lagi sebagai operator."}`,
+      confirmLabel: a.active ? "Nonaktifkan" : "Aktifkan",
+    });
+    if (!ok) return;
+    try {
+      await setOperatorActive(actor, eventId, a.uid, !a.active);
+      await fetchAdmins();
+      toast("success", a.active ? "Operator dinonaktifkan" : "Operator diaktifkan");
+    } catch (e) {
+      toast("error", friendlyError(e));
     }
   };
 
@@ -110,7 +118,7 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
         <h2 className="text-base font-extrabold text-slate-900">Ganti Password Operator Ini</h2>
         <div className="mt-3 grid gap-2 md:grid-cols-3">
           <input type="password" value={curPass} onChange={(e) => setCurPass(e.target.value)} placeholder="Password sekarang" className="rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-brand-600" />
-          <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="Password baru" className="rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-brand-600" />
+          <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="Password baru (min 6)" className="rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-brand-600" />
           <input type="password" value={newPass2} onChange={(e) => setNewPass2(e.target.value)} placeholder="Ulangi password baru" className="rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-brand-600" />
         </div>
         <button onClick={doChangePassword} className="mt-3 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-extrabold text-white hover:bg-brand-700">
@@ -121,18 +129,20 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
       {/* Operator */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
         <h2 className="text-base font-extrabold text-slate-900">Operator</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          Untuk menambah operator: akun baru DAFTAR dulu lewat halaman login operator (tombol &quot;Belum punya akun?&quot;) —
+          lalu tambahkan emailnya di sini. Akun pertama otomatis menjadi admin.
+        </p>
         <div className="mt-2 space-y-2">
           {admins.map((a) => (
-            <div key={a.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-2.5">
-              <div className="text-sm font-semibold">
-                {a.email ?? a.id} <span className="text-xs text-slate-400">({a.role ?? "operator"})</span>
-              </div>
+            <div key={a.uid} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-2.5">
+              <div className="text-sm font-semibold">{a.email ?? a.uid}</div>
               <div className="flex items-center gap-2">
                 <span className={`rounded-full px-2 py-0.5 text-xs font-extrabold ${a.active ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-500"}`}>
                   {a.active ? "aktif" : "nonaktif"}
                 </span>
                 <button
-                  onClick={() => setOperatorActive(actor, eventId, a.id, !a.active)}
+                  onClick={() => void doToggleOperator(a)}
                   className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50"
                 >
                   {a.active ? "Nonaktifkan" : "Aktifkan"}
@@ -140,15 +150,12 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
               </div>
             </div>
           ))}
+          {admins.length === 0 && <p className="py-2 text-center text-sm text-slate-500">Memuat daftar operator…</p>}
         </div>
         <div className="mt-3 flex flex-wrap items-end gap-2">
           <div className="min-w-[220px] flex-1">
-            <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Email operator baru</label>
-            <input value={newEmail} onChange={(e) => setNewEmail(e.target.value)} className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-brand-600" />
-          </div>
-          <div className="w-40">
-            <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Password</label>
-            <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-brand-600" />
+            <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Email akun terdaftar</label>
+            <input value={newEmail} onChange={(e) => setNewEmail(e.target.value)} className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-brand-600" placeholder="mis. juri2@email.com" />
           </div>
           <button onClick={doAddOperator} className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-extrabold text-white hover:bg-emerald-700">
             Tambah Operator

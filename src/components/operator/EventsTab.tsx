@@ -4,7 +4,7 @@
  * Tab Sesi / Event (V2 bagian C & J & K):
  * - Identitas event: nama, kode lomba, tanggal, lokasi, deskripsi.
  * - Status event 5 tahap: Draft / Persiapan / Berlangsung / Selesai / Dipublikasikan.
- *   Status selalu dari listener Firestore — tombol menampilkan loading & konfirmasi.
+ *   Status selalu realtime dari Supabase — tombol menampilkan loading & konfirmasi.
  * - Mode PIN juri (opsional, on/off) — dipakai halaman login juri.
  */
 import { useState } from "react";
@@ -159,7 +159,7 @@ export default function EventsTab({ actor, eventId, event, onDelete }: Props) {
               );
             })}
           </div>
-          <p className="mt-1.5 text-xs text-slate-500">Status tersimpan di Firebase — semua perangkat (tablet juri & layar publik) otomatis mengikuti.</p>
+          <p className="mt-1.5 text-xs text-slate-500">Status tersimpan di Supabase — semua perangkat (tablet juri & layar publik) otomatis mengikuti.</p>
         </div>
       </section>
 

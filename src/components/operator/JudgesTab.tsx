@@ -13,12 +13,10 @@ import { addJudge, quickAddJudges, updateJudge, setJudgePin, deleteJudge, reorde
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { friendlyError } from "@/lib/errors";
-import type { Timestamp } from "firebase/firestore";
 
-function isOnline(lastSeen: Timestamp | undefined | null): boolean {
+function isOnline(lastSeen: { seconds: number } | undefined | null): boolean {
   if (!lastSeen) return false;
-  const ms = (lastSeen as { toMillis?: () => number }).toMillis?.() ?? 0;
-  return Date.now() - ms < 120_000;
+  return Date.now() - lastSeen.seconds * 1000 < 120_000;
 }
 
 export default function JudgesTab({ actor }: { actor: string }) {

@@ -18,7 +18,7 @@
  *
  * Pengaman: kunci single-flight (anti dobel eksekusi), penanda gagal per ronde yang
  * KEDALUWARSA 60 detik (anti loop ulang + tetap mencoba lagi sendiri), tombol batalkan,
- * validasi diulang DI DALAM transaksi Firestore, dan pesan kuota Firebase yang jelas.
+ * validasi diulang DI DALAM RPC Postgres (atomik), dan pesan error yang jelas.
  */
 import { useEffect, useRef, useState } from "react";
 import { useEventData } from "@/lib/eventContext";

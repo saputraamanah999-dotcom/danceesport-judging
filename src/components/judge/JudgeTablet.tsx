@@ -8,19 +8,15 @@
  * aktif), dan pembatasan kategori tugas juri (operator menentukan kategori per juri).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { doc } from "firebase/firestore";
-import { onAuthStateChanged } from "firebase/auth";
-import { getAuthClient, getDb, isClient } from "@/lib/firebase";
-import { useLiveDoc } from "@/lib/useLiveQuery";
+import { isClient } from "@/lib/supabase";
 import { EventProvider, useEventData } from "@/lib/eventContext";
 import { backupDraft, clearBackup, restoreDraft, saveDraft, submitVote, heartbeat, endSession, judgeAllowedCategories, type DraftData } from "@/lib/judgeActions";
 import { friendlyError } from "@/lib/errors";
 import { useToast } from "@/components/Toast";
 import { useModal } from "@/components/Modal";
-import { SyncChip } from "@/components/SyncChip";
 import { useFullscreen, useWakeLock } from "@/hooks/useWakeLock";
 import { compareParticipants } from "@/lib/normalize";
-import type { JudgeDoc, JudgeSessionDoc, WithId } from "@/lib/types";
+import type { JudgeDoc, WithId } from "@/lib/types";
 
 interface Props {
   eventId: string;
@@ -37,28 +33,17 @@ export default function JudgeTablet({ eventId, judgeId, judgeName }: Props) {
 }
 
 function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
-  const { event, categories, participants, rounds, votes, drafts, activeCategory, activeRound, eventLoading, judges, judgeSlot, eventDances, connError } = useEventData();
+  const { event, categories, participants, rounds, votes, drafts, activeCategory, activeRound, eventLoading, judges, judgeSlot, eventDances, connError, sessions, uid, refreshAll } = useEventData();
   const toast = useToast();
   const modal = useModal();
   const { active: wakeActive, toggle: toggleWake } = useWakeLock();
   const { active: fsActive, toggle: toggleFs } = useFullscreen();
 
-  // UID anonim perangkat ini (dipakai untuk membaca sesi & slot sendiri)
-  const [uid, setUid] = useState("");
-  useEffect(() => {
-    if (!isClient) return;
-    const unsub = onAuthStateChanged(getAuthClient(), (u) => setUid(u?.uid ?? ""));
-    return unsub;
-  }, []);
-  const sessionDocRef = useMemo(
-    () => (eventId && uid && isClient ? doc(getDb(), "events", eventId, "judgeSessions", uid) : null),
-    [eventId, uid]
-  );
-  const sessionLQ = useLiveDoc<JudgeSessionDoc>(sessionDocRef);
-  const needConfirm = sessionLQ.data ? sessionLQ.data.confirmed !== true : false;
-
+  // UID anonim perangkat ini dari provider Supabase + sesi milik perangkat ini
   // ---- Pengambilalihan sesi: perangkat lain memegang slot nomor juri ini ----
   const takenOver = !!(judgeSlot && uid && judgeSlot.uid && judgeSlot.uid !== uid);
+  const mySession = useMemo(() => sessions.find((x) => x.id === uid) ?? null, [sessions, uid]);
+  const needConfirm = !takenOver && mySession ? mySession.confirmed !== true : false;
 
   // ---- Kategori tugas juri (operator mengatur per juri; kosong = semua) ----
   const myJudge: WithId<JudgeDoc> | undefined = judges.find((j) => j.id === judgeId);
@@ -155,7 +140,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     if (!lockedVote) return;
     setRecall(new Set(lockedVote.recall ?? []));
     setRanking(lockedVote.ranking ?? {});
-    setRestoredMsg(null); // data Firebase (terkirim) menang atas cadangan perangkat
+    setRestoredMsg(null); // data Supabase (terkirim) menang atas cadangan perangkat
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dance, lockedVoteTs]);
 
@@ -320,7 +305,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
             <button onClick={toggleWake} className={`rounded-lg px-2.5 py-1.5 text-xs font-bold ${wakeActive ? "bg-emerald-600" : "bg-white/10"}`}>
               {wakeActive ? "Layar Aktif" : "Jaga Layar"}
             </button>
-            <SyncChip />
+            <button onClick={() => void refreshAll()} className="rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-bold hover:bg-white/20">⟳ Muat Ulang</button>
             <button
               onClick={async () => {
                 const ok = await modal.confirm({ title: "Keluar sesi juri?", confirmLabel: "Keluar" });

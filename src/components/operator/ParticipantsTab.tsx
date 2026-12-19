@@ -4,23 +4,22 @@
  * Tab Peserta (V2 bagian F & L):
  * - Tambah (nomor dada otomatis ATAU manual), edit, hapus, impor massal, cari, filter status.
  * - Pilih banyak (checkbox) -> hapus massal dengan konfirmasi.
- * - Riwayat penilaian per peserta: rekap tanda recall per ronde (dibaca langsung dari Firestore
+ * - Riwayat penilaian per peserta: rekap tanda recall per ronde (dibaca langsung dari Supabase
  *   saat dialog dibuka — data terbaru, bukan cache layar).
  */
 import { useEffect, useMemo, useState } from "react";
-import { collection, getDocs, query } from "firebase/firestore";
-import { getDb, isClient } from "@/lib/firebase";
+import { sb, sbErrorText, mapParticipant, isClient } from "@/lib/supabase";
 import { useEventData } from "@/lib/eventContext";
-import { useLiveQuery } from "@/lib/useLiveQuery";
-import { addParticipant, updateParticipant, deleteParticipant, bulkImportParticipants, parseBulkParticipants, reorderDocs, copyParticipantsFromCategory, restoreParticipantFromTrash, restoreEliminatedParticipant } from "@/lib/operatorActions";
+import { addParticipant, updateParticipant, deleteParticipant, bulkImportParticipants, parseBulkParticipants, reorderDocs, copyParticipantsFromCategory, restoreParticipantFromTrash, restoreEliminatedParticipant, buildParticipantCopyText } from "@/lib/operatorActions";
 import { normalizeName, compareParticipants } from "@/lib/normalize";
+import { copyToClipboard } from "@/lib/csv";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { friendlyError } from "@/lib/errors";
 import type { CategoryDoc, ParticipantDoc, RoundDoc, VoteDoc, WithId } from "@/lib/types";
 
 export default function ParticipantsTab({ actor }: { actor: string }) {
-  const { eventId, categories, activeCategory, activeRound, rounds } = useEventData();
+  const { eventId, categories, activeCategory, activeRound, rounds, bump } = useEventData();
   const modal = useModal();
   const toast = useToast();
   const [catId, setCatId] = useState<string>("");
@@ -36,20 +35,32 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
   const chosenCat = categories.find((c) => c.id === catId) ?? activeCategory ?? categories[0] ?? null;
   const displayCatId = chosenCat?.id ?? "";
 
-  // V3.2: daftar peserta mengikuti kategori yang DIPILIH di dropdown (listener lokal,
-  // real-time) — bukan kategori aktif, agar tidak salah tampil/salah salin.
-  const chosenParticipantsLQ = useLiveQuery<ParticipantDoc>(
-    eventId && displayCatId && isClient ? query(collection(getDb(), "events", eventId, "categories", displayCatId, "participants")) : null
-  );
-  const chosenParticipants = chosenParticipantsLQ.data;
-
-  // V3.3 PEMULIHAN: tong sampah peserta kategori terpilih (hasil hapus tak sengaja)
-  const trashLQ = useLiveQuery<ParticipantDoc & { deletedAt?: unknown; deletedBy?: string }>(
-    eventId && displayCatId && isClient
-      ? query(collection(getDb(), "events", eventId, "categories", displayCatId, "participantsTrash"))
-      : null
-  );
-  const trashList = trashLQ.data;
+  // V3.2: daftar peserta mengikuti kategori yang DIPILIH di dropdown (fetch lokal,
+  // real-time via postgres_changes bump) — bukan kategori aktif, agar tidak salah tampil/salah salin.
+  const [chosenParticipants, setChosenParticipants] = useState<WithId<ParticipantDoc>[]>([]);
+  const [trashList, setTrashList] = useState<WithId<ParticipantDoc>[]>([]);
+  useEffect(() => {
+    if (!eventId || !displayCatId || !isClient) {
+      setChosenParticipants([]);
+      setTrashList([]);
+      return;
+    }
+    const db = sb();
+    let alive = true;
+    const fetchAll = async () => {
+      const [live, trash] = await Promise.all([
+        db.from("participants").select("*").eq("category_id", displayCatId).eq("deleted", false),
+        db.from("participants").select("*").eq("category_id", displayCatId).eq("deleted", true),
+      ]);
+      if (!alive) return;
+      if (live.error) { toast("error", sbErrorText(live.error)); return; }
+      setChosenParticipants(((live.data ?? []) as Record<string, unknown>[]).map(mapParticipant).sort(compareParticipants));
+      setTrashList(((trash.data ?? []) as Record<string, unknown>[]).map(mapParticipant));
+    };
+    void fetchAll();
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [eventId, displayCatId, bump.participants ?? 0]);
   const eliminatedList = useMemo(
     () => [...chosenParticipants].sort(compareParticipants).filter((p) => p.status === "eliminated"),
     [chosenParticipants]
@@ -100,8 +111,8 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
       const out: Record<string, number> = {};
       for (const s of sameNameSiblings) {
         try {
-          const snap = await getDocs(collection(getDb(), "events", eventId, "categories", s.id, "participants"));
-          out[s.id] = snap.size;
+          const { count, error } = await sb().from("participants").select("id", { count: "exact", head: true }).eq("category_id", s.id).eq("deleted", false);
+          out[s.id] = error ? 0 : count ?? 0;
         } catch {
           out[s.id] = 0;
         }
@@ -157,8 +168,8 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
     if (!displayCatId) return toast("warn", "Pilih kategori dulu");
     const text = await modal.prompt({
       title: `Impor Massal — ${chosenCat?.name ?? ""}`,
-      message: 'Tempel dari Excel/CSV. Satu baris satu peserta, format: "no dada,nama".',
-      placeholder: "101, Budi Santoso\n102, Ani Putri",
+      message: 'Tempel dari Excel/CSV atau hasil tombol "Salin Peserta". Satu baris satu peserta, format: "no dada,nama" — atau nama saja (no. dada dibuat otomatis).',
+      placeholder: "101, Budi Santoso\n102, Ani Putri\nBudi Santoso (no. otomatis)",
       multiline: true,
     });
     if (!text) return;
@@ -258,16 +269,14 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
     setHistoryLoading(true);
     setHistory({ bib: p.bib, name: p.name, rows: [] });
     try {
-      const db = getDb();
-      const rSnap = await getDocs(collection(db, "events", eventId, "categories", displayCatId, "rounds"));
+      const db = sb();
+      const { data: rRows } = await db.from("rounds").select("id, index, type").eq("category_id", displayCatId).order("index");
       const rowsOut: { round: string; cells: string }[] = [];
-      for (const r of rSnap.docs.sort((a, b) => (a.data().index ?? 0) - (b.data().index ?? 0))) {
-        const round = r.data() as RoundDoc;
-        const vSnap = await getDocs(collection(db, "events", eventId, "categories", displayCatId, "rounds", r.id, "votes"));
+      for (const rr of (rRows ?? []) as { id: string; index: number; type: string }[]) {
+        const { data: vRows } = await db.from("votes").select("dance, recall, ranking").eq("round_id", rr.id);
         const cells: string[] = [];
-        for (const vd of vSnap.docs) {
-          const v = vd.data() as VoteDoc;
-          if (round.type === "Final") {
+        for (const v of (vRows ?? []) as { dance: string; recall: string[] | null; ranking: Record<string, number> | null }[]) {
+          if (rr.type === "Final") {
             const rank = v.ranking?.[p.bib];
             if (rank != null) cells.push(`${v.dance} rank ${rank}`);
           } else if ((v.recall ?? []).includes(p.bib)) {
@@ -275,7 +284,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
           }
         }
         rowsOut.push({
-          round: `Ronde ${round.index} — ${round.type}`,
+          round: `Ronde ${rr.index} — ${rr.type}`,
           cells: cells.length ? cells.join(" · ") : "tidak dipilih / belum ada suara",
         });
       }
@@ -309,6 +318,18 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
         </select>
         {chosenCat && <span className="text-xs text-slate-500">Dance: {chosenCat.dances.join(", ")}</span>}
         <div className="ml-auto flex gap-2">
+          <button
+            onClick={() =>
+              copyToClipboard(buildParticipantCopyText(chosenParticipants)).then((ok) =>
+                toast(ok ? "success" : "warn", ok ? `${chosenParticipants.length} peserta disalin (no. dada,nama) — tempel di Impor Massal kategori mana pun` : "Tidak bisa menyalin")
+              )
+            }
+            disabled={chosenParticipants.length === 0}
+            className="rounded-lg bg-brand-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-brand-700 disabled:opacity-40"
+            title="Salin semua peserta kategori ini untuk ditempel di Impor Massal kategori lain"
+          >
+            Salin Peserta
+          </button>
           <button onClick={doImport} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50">
             Impor Massal
           </button>
@@ -557,7 +578,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
               <button onClick={() => setHistory(null)} className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-200">Tutup</button>
             </div>
             {historyLoading ? (
-              <p className="py-8 text-center text-sm text-slate-500">Memuat dari Firebase...</p>
+              <p className="py-8 text-center text-sm text-slate-500">Memuat dari Supabase...</p>
             ) : (
               <table className="mt-3 w-full text-sm">
                 <thead>
@@ -579,7 +600,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
                 </tbody>
               </table>
             )}
-            <p className="mt-2 text-xs text-slate-400">Data dibaca langsung dari Firebase saat dialog dibuka.</p>
+            <p className="mt-2 text-xs text-slate-400">Data dibaca langsung dari Supabase saat dialog dibuka.</p>
           </div>
         </div>
       )}

@@ -1,6 +1,6 @@
 {
-  "name": "dancesport-ejudging",
-  "version": "3.2.0",
+  "name": "danceesport-judging",
+  "version": "4.0.0",
   "private": true,
   "description": "Dancesport E-Judging & Scrutineering - Next.js 14 + Firebase (Spark, tanpa Cloud Functions)",
   "scripts": {
@@ -15,10 +15,10 @@
     "deploy:firebase": "firebase deploy --only firestore:rules,firestore:indexes"
   },
   "dependencies": {
-    "firebase": "^10.14.1",
     "next": "14.2.15",
     "react": "18.3.1",
-    "react-dom": "18.3.1"
+    "react-dom": "18.3.1",
+    "@supabase/supabase-js": "^2.47.10"
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^3.0.4",

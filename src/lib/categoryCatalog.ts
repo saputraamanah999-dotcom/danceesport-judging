@@ -3,7 +3,7 @@
  * 116 baris sumber (termasuk baris "Solo Dance Umum | C" yang berulang di dokumen — dipertahankan).
  * Ejaan asli dipertahankan persis ("Syncronize", "Solo Resing Star", "Pre Amateur", dll) —
  * perbaikan nama dilakukan manual lewat dashboard operator setelah impor (spesifikasi V2 bagian D).
- * Dipakai oleh: tombol "Impor dari Katalog" (tab Kategori) dan seed-firebase.js (katalog Firestore).
+ * Dipakai oleh: tombol "Impor dari Katalog" (tab Kategori) dan impor katalog v4 (Supabase).
  */
 
 export interface CatalogRow {

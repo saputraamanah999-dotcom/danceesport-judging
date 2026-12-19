@@ -28,7 +28,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </span>
             <span className="mx-1.5 opacity-50">&bull;</span>
             <span>
-              Cloud Firestore Real-Time &mdash; <span className="font-mono">danceeco-650ec</span>
+              Supabase Real-Time
             </span>
           </footer>
         </div>

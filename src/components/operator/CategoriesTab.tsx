@@ -7,7 +7,7 @@
  *   pilih sebagian/semua, idempoten (kategori yang sudah ada dilewati).
  * - Master dance per event: aktif/nonaktif, ganti nama, urutan, tambah, hapus.
  * - Cari & filter, pilih banyak, hapus massal, gabung/urai, aktifkan kategori
- *   (status diambil dari listener Firestore, bukan teks lokal).
+ *   (status realtime dari Supabase, bukan teks lokal).
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useEventData } from "@/lib/eventContext";
@@ -261,7 +261,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
     );
 
   // ---- V3.1: geser-drag urutan kategori — PENCET LAMA (~0,35 dtk) lalu geser ke posisi tujuan ----
-  // Bekerja dengan jari (HP/tablet) dan mouse. Urutan otomatis tersimpan real-time ke Firestore.
+  // Bekerja dengan jari (HP/tablet) dan mouse. Urutan otomatis tersimpan real-time ke Supabase.
   const catList = useMemo(() => [...categories].sort((a, b) => a.order - b.order), [categories]);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<{ id: string; before: boolean } | null>(null);
