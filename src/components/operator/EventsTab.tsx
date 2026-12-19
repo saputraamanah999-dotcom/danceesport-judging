@@ -13,6 +13,7 @@ import { updateEvent, updateEventCode } from "@/lib/operatorActions";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { EVENT_STATUSES, eventStatusLabel, type EventStatus, type WithId } from "@/lib/types";
+import { friendlyError } from "@/lib/errors";
 import type { EventDoc } from "@/lib/types";
 
 interface Props {
@@ -37,7 +38,7 @@ export default function EventsTab({ actor, eventId, event, onDelete }: Props) {
       await updateEvent(actor, eventId, patch);
       toast("success", successMsg);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(null);
   };
@@ -60,7 +61,7 @@ export default function EventsTab({ actor, eventId, event, onDelete }: Props) {
       await updateEventCode(actor, eventId, code);
       toast("success", "Kode lomba diubah");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(null);
   };
@@ -72,7 +73,7 @@ export default function EventsTab({ actor, eventId, event, onDelete }: Props) {
       await updateEvent(actor, eventId, { status: s });
       toast("success", `Status event: ${eventStatusLabel(s)}`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(null);
   };

@@ -5,6 +5,7 @@ import { useEventData } from "@/lib/eventContext";
 import { createRound, updateRound, setRoundStatus, deleteRound, resetRound, performElimination, rollbackElimination, setActiveRound, openRoundLive, setEventAutomation } from "@/lib/operatorActions";
 import { evaluateElimination, type TieResolution } from "@/lib/elimination";
 import { suggestQuota } from "@/lib/scoring";
+import { friendlyError } from "@/lib/errors";
 import { ROUND_TYPES } from "@/lib/types";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
@@ -27,7 +28,7 @@ export default function RoundsTab({ actor }: { actor: string }) {
       setNewQuota(0);
       toast("success", `Ronde ${newType} dibuat (kuota ${q})`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -65,7 +66,7 @@ export default function RoundsTab({ actor }: { actor: string }) {
       await deleteRound(actor, eventId, activeCategory!.id, r.id, `${r.index} ${r.type}`);
       toast("success", "Ronde dihapus");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -81,7 +82,7 @@ export default function RoundsTab({ actor }: { actor: string }) {
       const res = await resetRound(actor, eventId, activeCategory!.id, r.id, `${r.index} ${r.type}`);
       toast("success", `Ronde direset (${res.votes} suara + ${res.drafts} draft dihapus)`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -90,7 +91,7 @@ export default function RoundsTab({ actor }: { actor: string }) {
     try {
       await setEventAutomation(actor, eventId, patch);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -376,7 +377,7 @@ function EliminationPanel({ actor, round }: { actor: string; round: WithId<Round
       setChecked(false);
       setManual(new Set());
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(false);
   };
@@ -393,7 +394,7 @@ function EliminationPanel({ actor, round }: { actor: string; round: WithId<Round
       await rollbackElimination(actor, eventId, activeCategory!.id, round.id, `${round.index} ${round.type}`);
       toast("success", "Rollback berhasil");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 

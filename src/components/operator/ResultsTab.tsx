@@ -11,6 +11,8 @@ import { buildCsv, downloadText, copyToClipboard } from "@/lib/csv";
 import { openPrintReport, downloadExcel, type PrintReportMeta } from "@/lib/printReport";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
+import { compareBibs, compareParticipants } from "@/lib/normalize";
+import { friendlyError } from "@/lib/errors";
 import type { EventDoc, PublishedDoc, RoundDoc, VoteDoc, CategoryDoc, WithId } from "@/lib/types";
 
 export default function ResultsTab({ actor }: { actor: string }) {
@@ -121,7 +123,7 @@ export default function ResultsTab({ actor }: { actor: string }) {
       await editJudgeVote(actor, eventId, selCat, selRound, v.id, v.judgeId, v.dance, patch, reason);
       toast("success", "Skor diedit (tercatat di audit)");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -137,7 +139,7 @@ export default function ResultsTab({ actor }: { actor: string }) {
       await resetJudgeVotes(actor, eventId, selCat, selRound, judgeId, judgeName(judgeId), dances);
       toast("success", "Suara juri direset");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -220,7 +222,7 @@ export default function ResultsTab({ actor }: { actor: string }) {
       ...printMeta("DAFTAR PESERTA", cat?.name ?? "", [`Kategori: ${cat?.name ?? "-"}`, `Jumlah: ${participants.length} peserta`]),
       columns: ["No. Urut", "No. Dada", "Nama", "Status"],
       rows: [...participants]
-        .sort((a, b) => a.order - b.order)
+        .sort(compareParticipants)
         .map((p, i) => [i + 1, p.bib, p.name, p.status === "eliminated" ? `Gugur` : "Aktif"]),
     };
     openPrintReport(meta) ? toast("success", "Daftar peserta dibuka untuk cetak") : toast("error", "Popup diblokir browser — izinkan popup lalu coba lagi");
@@ -260,7 +262,7 @@ export default function ResultsTab({ actor }: { actor: string }) {
       });
       toast("success", "Dipublikasikan ke layar publik");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -416,7 +418,7 @@ function PublishedList({ actor }: { actor: string }) {
       await unpublishResults(actor, eventId, p.id, `${p.categoryName} — ${p.roundType}`);
       toast("success", "Publikasi dibatalkan");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -473,7 +475,7 @@ function MergedResults({ actor }: { actor: string }) {
     }
     return Object.entries(points)
       .map(([bib, v]) => ({ bib, ...v }))
-      .sort((a, b) => b.points - a.points || a.bib.localeCompare(b.bib));
+      .sort((a, b) => b.points - a.points || compareBibs(a.bib, b.bib));
   };
 
   return (

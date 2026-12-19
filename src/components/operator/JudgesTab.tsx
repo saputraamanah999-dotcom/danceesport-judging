@@ -12,6 +12,7 @@ import { useEventData } from "@/lib/eventContext";
 import { addJudge, quickAddJudges, updateJudge, setJudgePin, deleteJudge, reorderDocs, revokeSession, confirmSession } from "@/lib/operatorActions";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
+import { friendlyError } from "@/lib/errors";
 import type { Timestamp } from "firebase/firestore";
 
 function isOnline(lastSeen: Timestamp | undefined | null): boolean {
@@ -50,7 +51,7 @@ export default function JudgesTab({ actor }: { actor: string }) {
       setPin("");
       toast("success", `Juri "${name}" ditambahkan (nomor ${nextOrder})`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(false);
   };
@@ -78,7 +79,7 @@ export default function JudgesTab({ actor }: { actor: string }) {
       setQuickPin("");
       toast("success", `${n} juri dibuat`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(false);
   };
@@ -96,7 +97,7 @@ export default function JudgesTab({ actor }: { actor: string }) {
       await setJudgePin(actor, eventId, id, p.trim());
       toast("success", "PIN diganti");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -125,7 +126,7 @@ export default function JudgesTab({ actor }: { actor: string }) {
       await updateJudge(actor, eventId, id, { allowedCategories: ids });
       toast("success", ids.length === 0 ? "Juri ini boleh menilai SEMUA kategori" : `Tugas disimpan: ${ids.length} kategori`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -136,7 +137,7 @@ export default function JudgesTab({ actor }: { actor: string }) {
       await deleteJudge(actor, eventId, id, jname);
       toast("success", "Juri dihapus");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 

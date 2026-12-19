@@ -56,8 +56,14 @@ export default function JuriPage() {
             return;
           }
         }
-      } catch {
-        // sesi tidak valid -> login ulang
+      } catch (e) {
+        // Gagal MEMBACA sesi (bukan sesi hilang): kuota Firebase habis / jaringan.
+        // Jangan langsung disuruh login ulang — tampilkan sebabnya yang jelas.
+        setError(
+          `Sesi Anda ada tetapi data tidak bisa dibaca: ${(e as Error).message}. Coba lagi beberapa menit (atau muat ulang halaman ini).`
+        );
+        setPhase("login");
+        return;
       }
       localStorage.removeItem("dej.juri.pointer");
       setPhase("login");

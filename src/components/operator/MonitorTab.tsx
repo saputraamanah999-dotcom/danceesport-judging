@@ -2,6 +2,7 @@
 
 import { useMemo } from "react";
 import { useEventData } from "@/lib/eventContext";
+import { compareParticipants } from "@/lib/normalize";
 import { evaluateAutomation, judgesForCategory } from "@/lib/automation";
 
 /** Monitor live: tabel juri x peserta realtime (draft vs terkirim). */
@@ -12,7 +13,7 @@ export default function MonitorTab() {
   const sortedJudges = useMemo(() => [...judges].sort((a, b) => a.order - b.order), [judges]);
   // Hanya peserta AKTIF yang dipantau/dihitung (sama dengan tablet juri & hasil)
   const sortedParts = useMemo(
-    () => participants.filter((p) => p.status === "active").sort((a, b) => a.order - b.order),
+    () => participants.filter((p) => p.status === "active").sort(compareParticipants),
     [participants]
   );
 

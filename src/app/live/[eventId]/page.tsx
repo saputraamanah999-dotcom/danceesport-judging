@@ -11,6 +11,7 @@ import Link from "next/link";
 import { getDb, isClient } from "@/lib/firebase";
 import { useLiveQuery } from "@/lib/useLiveQuery";
 import { SyncChip } from "@/components/SyncChip";
+import { compareBibs } from "@/lib/normalize";
 import type { PublishedDoc, PublishedRow } from "@/lib/types";
 
 export default function LivePage() {
@@ -65,7 +66,7 @@ export default function LivePage() {
               <tbody>
                 {p.rows
                   .slice()
-                  .sort((a: PublishedRow, b: PublishedRow) => (a.place ?? 999) - (b.place ?? 999) || a.bib.localeCompare(b.bib))
+                  .sort((a: PublishedRow, b: PublishedRow) => (a.place ?? 999) - (b.place ?? 999) || compareBibs(a.bib, b.bib))
                   .map((row) => (
                     <tr key={row.bib} className={row.place === 1 ? "bg-amber-500/10" : ""}>
                       <td className="px-5 py-2.5 font-extrabold">

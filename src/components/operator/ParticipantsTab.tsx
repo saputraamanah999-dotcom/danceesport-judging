@@ -13,9 +13,10 @@ import { getDb, isClient } from "@/lib/firebase";
 import { useEventData } from "@/lib/eventContext";
 import { useLiveQuery } from "@/lib/useLiveQuery";
 import { addParticipant, updateParticipant, deleteParticipant, bulkImportParticipants, parseBulkParticipants, reorderDocs, copyParticipantsFromCategory, restoreParticipantFromTrash, restoreEliminatedParticipant } from "@/lib/operatorActions";
-import { normalizeName } from "@/lib/normalize";
+import { normalizeName, compareParticipants } from "@/lib/normalize";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
+import { friendlyError } from "@/lib/errors";
 import type { CategoryDoc, ParticipantDoc, RoundDoc, VoteDoc, WithId } from "@/lib/types";
 
 export default function ParticipantsTab({ actor }: { actor: string }) {
@@ -50,7 +51,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
   );
   const trashList = trashLQ.data;
   const eliminatedList = useMemo(
-    () => [...chosenParticipants].sort((a, b) => a.order - b.order).filter((p) => p.status === "eliminated"),
+    () => [...chosenParticipants].sort(compareParticipants).filter((p) => p.status === "eliminated"),
     [chosenParticipants]
   );
 
@@ -65,7 +66,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
       const name = await restoreParticipantFromTrash(actor, eventId, displayCatId, b);
       toast("success", `Peserta no. ${b} (${name}) dipulihkan`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -80,7 +81,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
       await restoreEliminatedParticipant(actor, eventId, displayCatId, p.bib, p.name);
       toast("success", `No. ${p.bib} diaktifkan kembali`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -112,7 +113,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
     };
   }, [sameNameSiblings, eventId, displayCatId]);
 
-  const sorted = useMemo(() => [...chosenParticipants].sort((a, b) => a.order - b.order), [chosenParticipants]);
+  const sorted = useMemo(() => [...chosenParticipants].sort(compareParticipants), [chosenParticipants]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -147,7 +148,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
       setBib("");
       setName("");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(false);
   };
@@ -168,7 +169,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
       const res = await bulkImportParticipants(actor, eventId, displayCatId, rows);
       toast("success", `${res.added.length} peserta ditambahkan, ${res.skipped.length} dilewati (no dada duplikat)`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(false);
   };
@@ -192,7 +193,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
           : `Tidak ada yang perlu disalin${res.skipped > 0 ? ` — ${res.skipped} peserta sudah ada di sini` : " (kategori asal kosong)"}`
       );
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(false);
   };
@@ -223,7 +224,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
       });
       toast("success", "Peserta dihapus");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 

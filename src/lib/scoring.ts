@@ -10,6 +10,7 @@
  * akhir (loloskan semua / pilih manual) menjadi hak operator dan dicatat di audit.
  */
 import type { RoundType } from "./types";
+import { compareBibs } from "./normalize";
 
 export interface VoteCell {
   judgeId: string;
@@ -70,7 +71,7 @@ export function computeRecallResults(cells: VoteCell[], bibs: string[]): RecallR
   const marks = sumRecallMarks(cells, bibs);
   return [...bibs]
     .map((b) => ({ bib: b, marks: marks[b] }))
-    .sort((a, b) => b.marks - a.marks || a.bib.localeCompare(b.bib));
+    .sort((a, b) => b.marks - a.marks || compareBibs(a.bib, b.bib));
 }
 
 /**
@@ -126,7 +127,7 @@ export function computeRule10(ranksByBib: Record<string, number[]>, numJudges: n
   const bibs = Object.keys(ranksByBib);
   const N = bibs.length;
   const results: FinalRow[] = [];
-  let remaining = [...bibs].sort((a, b) => a.localeCompare(b));
+  let remaining = [...bibs].sort(compareBibs);
   let place = 1;
 
   while (remaining.length > 0) {
@@ -150,7 +151,7 @@ export function computeRule10(ranksByBib: Record<string, number[]>, numJudges: n
     } else {
       // tidak terputuskan: semua di pool berbagi tempat yang sama
       const group = pool.length > 0 ? pool : remaining;
-      results.push({ place, bibs: [...group].sort((a, b) => a.localeCompare(b)), tied: true });
+      results.push({ place, bibs: [...group].sort(compareBibs), tied: true });
       place += group.length;
       remaining = remaining.filter((b) => !group.includes(b));
     }
@@ -183,7 +184,7 @@ export function computeRule11(cells: VoteCell[], bibs: string[]): FinalRow[] {
     }
   }
 
-  const sorted = [...bibs].sort((a, b) => total[a] - total[b] || a.localeCompare(b));
+  const sorted = [...bibs].sort((a, b) => total[a] - total[b] || compareBibs(a, b));
   const results: FinalRow[] = [];
   let i = 0;
   let place = 1;
@@ -227,7 +228,7 @@ export function computeRule11(cells: VoteCell[], bibs: string[]): FinalRow[] {
         rest = rest.filter((b) => b !== winner![0]);
         place += 1;
       } else {
-        results.push({ place, bibs: [...rest].sort((a, b) => a.localeCompare(b)), tied: true });
+        results.push({ place, bibs: [...rest].sort(compareBibs), tied: true });
         place += rest.length;
         rest = [];
       }

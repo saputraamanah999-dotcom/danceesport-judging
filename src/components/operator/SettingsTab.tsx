@@ -17,6 +17,7 @@ import { copyToClipboard } from "@/lib/csv";
 import { useEventData } from "@/lib/eventContext";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
+import { friendlyError } from "@/lib/errors";
 import type { WithId } from "@/lib/types";
 
 interface AdminRow {
@@ -96,7 +97,7 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
       await updateEvent(actor, eventId, { pointsTable: points.map((p) => (Number.isFinite(p) ? p : 0)) });
       toast("success", "Tabel poin final disimpan");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 

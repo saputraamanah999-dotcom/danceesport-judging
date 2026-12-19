@@ -42,6 +42,8 @@ export interface EventBundle {
   activeCategory: WithId<CategoryDoc> | null;
   activeRound: WithId<RoundDoc> | null;
   loading: boolean;
+  /** Pesan error listener pertama (mis. kuota harian Firebase habis) - null bila sehat. */
+  connError: string | null;
 }
 
 interface Ctx extends EventBundle {
@@ -128,7 +130,7 @@ export function EventProvider({
   const auditQ = useMemo(
     () =>
       scope === "operator" && eventId && isClient
-        ? query(collection(getDb(), "events", eventId, "auditLogs"), orderBy("createdAt", "desc"), limit(150))
+        ? query(collection(getDb(), "events", eventId, "auditLogs"), orderBy("createdAt", "desc"), limit(25))
         : null,
     [scope, eventId]
   );
@@ -166,6 +168,9 @@ export function EventProvider({
       activeCategory,
       activeRound,
       loading: ev.loading || judges.loading || categories.loading,
+      connError:
+        ev.error?.message ?? judges.error?.message ?? categories.error?.message ?? participants.error?.message ??
+        rounds.error?.message ?? votes.error?.message ?? drafts.error?.message ?? eventDances.error?.message ?? null,
     }),
     [
       eventId, scope, judgeId, ev, judges, categories, participants, rounds, votes, drafts, sessions, slotLQ, eventDances, auditLogs,

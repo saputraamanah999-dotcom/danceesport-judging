@@ -29,6 +29,7 @@ import { useSyncStatus } from "@/lib/syncStatus";
 import { repairCounters, revokeSession } from "@/lib/operatorActions";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
+import { friendlyError } from "@/lib/errors";
 import type { JudgeSessionDoc, WithId } from "@/lib/types";
 
 const APP_VERSION = "3.0.0";
@@ -182,7 +183,7 @@ export default function DebugTab({ actor, eventId }: { actor: string; eventId: s
       await revokeSession(actor, eventId, uid, judgeId ?? "-");
       toast("success", "Sesi dicabut");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 

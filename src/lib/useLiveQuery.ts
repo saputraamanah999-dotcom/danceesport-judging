@@ -39,7 +39,6 @@ export function useLiveQuery<T = DocumentData>(q: Query<DocumentData> | null): L
     let alive = true;
     const unsub = onSnapshot(
       q,
-      { includeMetadataChanges: true },
       (snap) => {
         if (!alive) return;
         reportSnapshotMeta(snap.metadata.fromCache, snap.metadata.hasPendingWrites);
@@ -84,7 +83,6 @@ export function useLiveDoc<T = DocumentData>(ref: DocumentReference<DocumentData
     let alive = true;
     const unsub = onSnapshot(
       ref,
-      { includeMetadataChanges: true },
       (snap) => {
         if (!alive) return;
         reportSnapshotMeta(snap.metadata.fromCache, snap.metadata.hasPendingWrites);

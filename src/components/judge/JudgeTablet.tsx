@@ -14,10 +14,12 @@ import { getAuthClient, getDb, isClient } from "@/lib/firebase";
 import { useLiveDoc } from "@/lib/useLiveQuery";
 import { EventProvider, useEventData } from "@/lib/eventContext";
 import { backupDraft, clearBackup, restoreDraft, saveDraft, submitVote, heartbeat, endSession, judgeAllowedCategories, type DraftData } from "@/lib/judgeActions";
+import { friendlyError } from "@/lib/errors";
 import { useToast } from "@/components/Toast";
 import { useModal } from "@/components/Modal";
 import { SyncChip } from "@/components/SyncChip";
 import { useFullscreen, useWakeLock } from "@/hooks/useWakeLock";
+import { compareParticipants } from "@/lib/normalize";
 import type { JudgeDoc, JudgeSessionDoc, WithId } from "@/lib/types";
 
 interface Props {
@@ -35,7 +37,7 @@ export default function JudgeTablet({ eventId, judgeId, judgeName }: Props) {
 }
 
 function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
-  const { event, categories, participants, rounds, votes, drafts, activeCategory, activeRound, eventLoading, judges, judgeSlot, eventDances } = useEventData();
+  const { event, categories, participants, rounds, votes, drafts, activeCategory, activeRound, eventLoading, judges, judgeSlot, eventDances, connError } = useEventData();
   const toast = useToast();
   const modal = useModal();
   const { active: wakeActive, toggle: toggleWake } = useWakeLock();
@@ -90,7 +92,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
   const quota = activeRound?.quota ?? 0;
   // Hanya peserta AKTIF yang dinilai (yang gugur disembunyikan — sama dengan perhitungan operator)
   const sortedParts = useMemo(
-    () => participants.filter((p) => p.status === "active").sort((a, b) => a.order - b.order),
+    () => participants.filter((p) => p.status === "active").sort(compareParticipants),
     [participants]
   );
   const vote = votes.find((v) => v.dance === dance);
@@ -129,7 +131,8 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     (async () => {
       const local = await restoreDraft(eventId, roundId, judgeId, dance);
       if (!alive) return;
-      if (local) {
+      const hasRemote = votes.some((v) => v.dance === dance) || drafts.some((d) => d.id === `${judgeId}_${dance}`);
+      if (local && !hasRemote) {
         const count = isFinal ? Object.keys(local.ranking ?? {}).length : (local.recall ?? []).length;
         setRestoredMsg(`Dipulihkan: ${count} peserta dipulihkan dari perangkat ini`);
         setRecall(new Set(local.recall ?? []));
@@ -152,6 +155,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     if (!lockedVote) return;
     setRecall(new Set(lockedVote.recall ?? []));
     setRanking(lockedVote.ranking ?? {});
+    setRestoredMsg(null); // data Firebase (terkirim) menang atas cadangan perangkat
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dance, lockedVoteTs]);
 
@@ -284,7 +288,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
       const nextUnsent = dances.find((d) => d !== dance && !votes.some((v) => v.dance === d && v.locked));
       if (nextUnsent) setDance(nextUnsent);
     } catch (e) {
-      toast("error", `Gagal mengirim: ${(e as Error).message}`);
+      toast("error", `Gagal mengirim: ${friendlyError(e)}`);
       dirtyRef.current = true;
     }
   };
@@ -358,6 +362,12 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
 
       {/* Banner status */}
       <div className="mx-auto w-full max-w-3xl space-y-2 px-3 pt-3">
+        {connError && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm font-bold text-red-800">
+            <span>Koneksi data bermasalah: {friendlyError(connError)}</span>
+            <button onClick={() => window.location.reload()} className="rounded-md bg-red-100 px-2 py-1 text-xs">Muat Ulang</button>
+          </div>
+        )}
         {takenOver && (
           <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm font-bold text-red-800">
             Sesi diambil alih perangkat lain untuk nomor juri ini. Tablet ini tidak bisa menilai lagi — hubungi operator bila ini keliru.
@@ -381,7 +391,11 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
         )}
         {!activeRound || roundClosed ? (
           <div className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-slate-600">
-            {activeRound ? `Ronde ${activeRound.index} ${activeRound.type} sedang ${activeRound.status}. Menunggu operator...` : "Menunggu operator menentukan ronde..."}
+            {activeRound
+              ? event?.autoAdvance === true
+                ? `Ronde ${activeRound.index} ${activeRound.type} selesai ditutup — OTOMATIS lanjut ke ronde berikutnya beberapa detik lagi (jangan keluar dari halaman ini).`
+                : `Ronde ${activeRound.index} ${activeRound.type} sedang ${activeRound.status}. Menunggu operator membuka ronde berikutnya...`
+              : "Menunggu operator menentukan ronde..."}
           </div>
         ) : locked ? (
           <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-sm font-bold text-emerald-800">

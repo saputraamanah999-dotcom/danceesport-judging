@@ -31,6 +31,7 @@ import { MAX_DANCES, isValidCustomDanceCode } from "@/lib/dances";
 import { CATEGORY_CATALOG_GROUPS, CATEGORY_CATALOG_ROW_COUNT, type CatalogGroup } from "@/lib/categoryCatalog";
 import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
+import { friendlyError } from "@/lib/errors";
 import type { CategoryDoc, DanceDoc, WithId } from "@/lib/types";
 
 export default function CategoriesTab({ actor }: { actor: string }) {
@@ -115,7 +116,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
         setNewDances([]);
       }
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusyId(null);
   };
@@ -142,7 +143,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
       await updateCategory(actor, eventId, id, { dances: list });
       toast("success", "Dance diperbarui");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusyId(null);
   };
@@ -155,7 +156,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
       await updateCategory(actor, eventId, id, { name: n.trim() });
       toast("success", "Nama kategori diubah");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusyId(null);
   };
@@ -178,7 +179,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
       });
       toast("success", "Kategori dihapus");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusyId(null);
   };
@@ -215,7 +216,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
       await activateCategoryLive(actor, eventId, id, cname);
       toast("success", `${cname} GO-LIVE — ronde dibuka & semua juri langsung bisa menilai`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusyId(null);
   };
@@ -226,7 +227,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
       await setCategoryActive(actor, eventId, id, !active);
       toast("success", `${cname} ${!active ? "diaktifkan" : "dinonaktifkan"}`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusyId(null);
   };
@@ -249,7 +250,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
       setSelected(new Set());
       toast("success", "Kategori digabungkan");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusyId(null);
   };
@@ -607,7 +608,7 @@ function ImportPanel({ open, onClose, actor }: { open: boolean; onClose: () => v
       setPicked(new Set());
       onClose();
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(false);
   };
@@ -717,7 +718,7 @@ function DanceMaster({ actor }: { actor: string }) {
       setNewNameDance("");
       toast("success", "Dance baru ditambahkan");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
     setBusy(false);
   };
@@ -729,7 +730,7 @@ function DanceMaster({ actor }: { actor: string }) {
       await updateEventDance(actor, eventId, d.code, { name: n.trim() });
       toast("success", "Nama dance diubah");
     } catch (e) {
-      toast("error", (e as Error).message);
+      toast("error", friendlyError(e));
     }
   };
 
@@ -787,7 +788,7 @@ function DanceMaster({ actor }: { actor: string }) {
                       await deleteEventDance(actor, eventId, d.code, usageCount(d.code));
                       toast("success", "Dance dihapus");
                     } catch (e) {
-                      toast("error", (e as Error).message);
+                      toast("error", friendlyError(e));
                     }
                   }}
                   className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100"
