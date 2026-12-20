@@ -292,10 +292,17 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
       <header className="sticky top-0 z-30 bg-gradient-to-r from-slate-900 to-slate-800 text-white">
         <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 px-4 py-3">
           <div>
-            <div className="text-sm font-extrabold">{event?.name ?? "Lomba"}</div>
-            <div className="text-xs text-slate-400">
-              {judgeName} · {activeCategory?.name ?? "—"}
-              {activeRound ? ` · Ronde ${activeRound.index} ${activeRound.type}` : ""}
+            <div className="text-xs font-bold text-slate-300">{event?.name ?? "Lomba"}</div>
+            <div className="mt-0.5 text-xl leading-tight font-black text-white">{activeCategory?.name ?? "Kategori —"}</div>
+            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+              {activeRound ? (
+                <span className="rounded-lg bg-emerald-500/25 px-2.5 py-1 text-sm font-black tracking-wide text-emerald-300">
+                  RONDE {activeRound.index} · {activeRound.type.toUpperCase()}
+                </span>
+              ) : (
+                <span className="rounded-lg bg-white/10 px-2.5 py-1 text-sm font-black text-slate-300">MENUNGGU RONDE…</span>
+              )}
+              <span className="text-xs font-bold text-slate-400">Juri: {judgeName}</span>
             </div>
           </div>
           <div className="flex items-center gap-1.5">
@@ -344,6 +351,17 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
           </div>
         )}
       </header>
+
+      {/* Papan info besar: kategori + ronde + dance aktif */}
+      <div className="mx-auto w-full max-w-3xl px-3 pt-3">
+        <div className="rounded-2xl bg-slate-900 px-4 py-3 text-center text-white shadow">
+          <div className="text-lg font-black leading-tight sm:text-xl">{activeCategory?.name ?? "Kategori —"}</div>
+          <div className="mt-0.5 text-sm font-black text-emerald-300 sm:text-base">
+            Ronde {activeRound ? `${activeRound.index} · ${activeRound.type}` : "menunggu…"}
+            {dance ? ` · Dance ${dance}` : ""}
+          </div>
+        </div>
+      </div>
 
       {/* Banner status */}
       <div className="mx-auto w-full max-w-3xl space-y-2 px-3 pt-3">
