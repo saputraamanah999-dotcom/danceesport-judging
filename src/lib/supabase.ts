@@ -15,12 +15,55 @@ export const isClient = typeof window !== "undefined";
 
 let _db: SupabaseClient | null = null;
 
+/**
+ * Kunci model aplikasi memakai camelCase (pointsTable, pinRequired, ...) sedangkan
+ * kolom Postgres snake_case (points_table, pin_required, ...). Semua write
+ * (insert/update/upsert) dipetakan OTOMATIS di sini, jadi pemanggil boleh
+ * memakai nama model apa pun dan salah ketik kolom tidak mungkin terjadi lagi.
+ */
+const snakeKey = (k: string) => k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+
+function toDbRow(row: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    const key = snakeKey(k);
+    // Kolom tipe DATE tidak menerima string kosong
+    out[key] = key === "date" && v === "" ? null : v;
+  }
+  return out;
+}
+
+function mapWriteArgs(args: unknown[]): unknown[] {
+  if (args.length === 0) return args;
+  const [first, ...rest] = args as [unknown, ...unknown[]];
+  if (first === null || first === undefined || typeof first !== "object") return args;
+  const mapped = Array.isArray(first)
+    ? first.map((x) => (x && typeof x === "object" && !Array.isArray(x) ? toDbRow(x as Record<string, unknown>) : x))
+    : toDbRow(first as Record<string, unknown>);
+  return [mapped, ...rest];
+}
+
 export function sb(): SupabaseClient {
   if (_db) return _db;
-  _db = createClient(supabaseConfig.url, supabaseConfig.anonKey, {
+  const raw = createClient(supabaseConfig.url, supabaseConfig.anonKey, {
     auth: { persistSession: true, autoRefreshToken: true },
     realtime: { params: { eventsPerSecond: 20 } },
   });
+  // Bungkus .from(): insert/update/upsert memetakan payload ke snake_case dulu.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const rawAny = raw as any;
+  const origFrom = rawAny.from.bind(raw);
+  rawAny.from = (table: string) => {
+    const b = origFrom(table);
+    for (const m of ["insert", "update", "upsert"] as const) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const orig = b[m].bind(b) as any;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      b[m] = (...a: any[]) => orig(...mapWriteArgs(a));
+    }
+    return b;
+  };
+  _db = raw as SupabaseClient;
   return _db;
 }
 
@@ -195,6 +238,9 @@ export function sbErrorText(e: { message?: string; code?: string; details?: stri
   if (!e) return "Kesalahan tak diketahui";
   const msg = e.message ?? "";
   const code = e.code ?? "";
+  if (/PGRST204|Could not find the .* column/i.test(msg + code)) {
+    return "Nama kolom tidak cocok dengan database (versi aplikasi lama). Tarik-turun untuk memuat versi baru, lalu coba lagi.";
+  }
   if (/relation .* does not exist|PGRST205/i.test(msg + code)) {
     return "Tabel database belum terbaca. Bila SQL setup sudah dijalankan: cache API Supabase belum segar — tunggu ±1 menit lalu tekan Muat Ulang / coba lagi. Bila belum: jalankan supabase_setup.sql di Dashboard → SQL Editor (lihat tab Debug)."
   }

@@ -55,7 +55,7 @@ export async function createEvent(
   const eventId = String(data!.id);
   // Master dance default per event (dikelola operator di tab Kategori)
   const { error: dErr } = await db.from("dances").insert(
-    DEFAULT_DANCES.map((d, i) => ({ event_id: eventId, code: d.code, name: d.name, active: true, order: i + 1, custom: false }))
+    DEFAULT_DANCES.map((d, i) => ({ event_id: eventId, code: d.code, name: d.name, active: true, ord: i + 1, custom: false }))
   );
   if (dErr) console.warn("Master dance gagal dibuat:", dErr.message);
   return eventId;
