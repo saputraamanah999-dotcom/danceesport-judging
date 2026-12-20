@@ -8,10 +8,11 @@
  * Heartbeat, autosave draft (debounce di UI), cadangan IndexedDB, kirim suara (locked).
  */
 import { sb, sbErrorText } from "./supabase";
+import { BizError } from "./errors";
 import type { User } from "@supabase/supabase-js";
 import type { JudgeDoc, WithId } from "./types";
 
-function err(msg: string): never { throw new Error(msg); }
+function err(msg: string): never { throw new BizError(msg); }
 
 function throwIfErr(e: { message?: string } | null) {
   if (e) throw new Error(sbErrorText(e));

@@ -3,7 +3,11 @@
  * Prioritas: PGRST204 (kolom tak cocok) beda dari PGRST205 (tabel/cache).
  * Error tak terduga menyertakan potongan pesan mentah supaya mudah dilaporkan.
  */
+/** Error aturan bisnis (validasi aplikasi) — pesannya final, tanpa akhiran teknis. */
+export class BizError extends Error {}
+
 export function friendlyError(e: unknown): string {
+  if (e instanceof BizError) return e.message;
   const raw = e instanceof Error ? e.message : String(e ?? "");
   if (/PGRST204|Could not find the .* column/i.test(raw)) {
     return `Nama kolom tidak cocok dengan database (versi aplikasi lama). Tarik-turun untuk memuat versi baru, lalu coba lagi. Detail: ${raw.slice(0, 140)}`;

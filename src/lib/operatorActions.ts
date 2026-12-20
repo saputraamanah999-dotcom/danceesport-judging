@@ -5,13 +5,14 @@
  * - Tanpa audit log (fitur dihapus di v4.0 atas permintaan).
  */
 import { isClient, sb, sbErrorText } from "./supabase";
+import { BizError } from "./errors";
 import { normalizeName, compareBibs } from "./normalize";
 import { computeRecallResults, decideRecall, computeRule10, computeRule11, nextRoundType, suggestQuota } from "./scoring";
 import { evaluateElimination, type TieResolution } from "./elimination";
 import { DEFAULT_DANCES, isValidCustomDanceCode } from "./dances";
 import type { EventStatus, RoundType, WithId } from "./types";
 
-function err(msg: string): never { throw new Error(msg); }
+function err(msg: string): never { throw new BizError(msg); }
 
 function throwIfErr(e: { message?: string } | null) {
   if (e) throw new Error(sbErrorText(e));

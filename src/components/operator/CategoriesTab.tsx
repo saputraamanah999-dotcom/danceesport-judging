@@ -512,8 +512,11 @@ export default function CategoriesTab({ actor }: { actor: string }) {
                     )}
                   </div>
                   <div className="text-xs text-slate-500">
-                    Dance: {c.dances.join(", ")}
-                    {c.sourceLines && c.sourceLines.length > 0 ? ` · baris katalog ${c.sourceLines[0]}${c.sourceLines.length > 1 ? `-${c.sourceLines[c.sourceLines.length - 1]}` : ""}` : ""}
+                    {(!c.dances || c.dances.length === 0) ? (
+                      <span className="font-bold text-amber-700">⚠ Belum ada dansa — tekan tombol Dance untuk memilih</span>
+                    ) : (
+                      <>Dance: {c.dances.join(", ")}{c.sourceLines && c.sourceLines.length > 0 ? ` · baris katalog ${c.sourceLines[0]}${c.sourceLines.length > 1 ? `-${c.sourceLines[c.sourceLines.length - 1]}` : ""}` : ""}</>
+                    )}
                   </div>
                 </div>
               </div>

@@ -40,8 +40,9 @@ const TABS = [
 type TabId = (typeof TABS)[number]["id"];
 
 /** Hook kecil: daftar event realtime (postgres_changes) untuk pemilih event di header. */
-function useLiveEvents(): { events: WithId<EventDoc>[]; error: string | null; refresh: () => void } {
+function useLiveEvents(): { events: WithId<EventDoc>[]; error: string | null; eventsLoading: boolean; refresh: () => void } {
   const [events, setEvents] = useState<WithId<EventDoc>[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const refresh = () => setTick((t) => t + 1);
@@ -53,6 +54,7 @@ function useLiveEvents(): { events: WithId<EventDoc>[]; error: string | null; re
       if (!alive) return;
       if (error) setError(sbErrorText(error));
       else { setError(null); setEvents((data ?? []).map(mapEvent) as WithId<EventDoc>[]); }
+      setEventsLoading(false);
     };
     void fetchAll();
     const ch = client.channel("db:events-list")
@@ -60,11 +62,11 @@ function useLiveEvents(): { events: WithId<EventDoc>[]; error: string | null; re
       .subscribe();
     return () => { alive = false; void client.removeChannel(ch); };
   }, [tick]);
-  return { events: events.filter((e) => !e.id.startsWith("__")), error, refresh };
+  return { events: events.filter((e) => !e.id.startsWith("__")), error, eventsLoading, refresh };
 }
 
 export default function OperatorDashboard({ email }: { email: string }) {
-  const { events: list, error: eventsError, refresh: refreshEvents } = useLiveEvents();
+  const { events: list, error: eventsError, eventsLoading, refresh: refreshEvents } = useLiveEvents();
   const events = list;
 
   const [eventId, setEventId] = useState<string>("");
@@ -89,7 +91,8 @@ export default function OperatorDashboard({ email }: { email: string }) {
   const doCreateEvent = async () => {
     const name = await modal.prompt({ title: "Buat Event Baru", message: "Nama kejuaraan/sesi:", placeholder: "mis. Kejuaraan Kota 2026" });
     if (!name) return;
-    const code = await modal.prompt({ title: "Kode Lomba", message: "Kode unik untuk login juri (3-24, huruf besar/angka):", placeholder: "mis. DANCECO26" });
+    const suggested = (name.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6) || "EVENT") + String(Math.floor(Math.random() * 90) + 10);
+    const code = await modal.prompt({ title: "Kode Lomba", message: "Kode unik untuk login juri — SUDAH DIISI OTOMATIS dari nama, boleh diganti:", initial: suggested, placeholder: "mis. DANCECO26" });
     if (!code) return;
     try {
       const id = await createEvent(email, name, code);
@@ -194,7 +197,12 @@ export default function OperatorDashboard({ email }: { email: string }) {
             {eventsError} <button onClick={() => window.location.reload()} className="ml-2 rounded bg-red-100 px-2 py-1 text-xs">Muat Ulang</button>
           </div>
         )}
-        {events.length === 0 ? (
+        {events.length === 0 && eventsLoading ? (
+          <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center">
+            <p className="text-lg font-extrabold text-slate-700">Memuat daftar event…</p>
+            <p className="mt-1 text-sm text-slate-500">Mengambil data dari Supabase.</p>
+          </div>
+        ) : events.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center">
             <p className="text-lg font-extrabold text-slate-700">Belum ada event</p>
             <p className="mt-1 text-sm text-slate-500">Klik tombol <b>+ Event</b> di atas untuk membuat kejuaraan pertama.</p>
