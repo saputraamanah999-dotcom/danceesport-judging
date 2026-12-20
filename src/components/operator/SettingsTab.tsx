@@ -1,49 +1,28 @@
 "use client";
 
 /**
- * Pengaturan — SUPABASE v4.0.
+ * Pengaturan — SUPABASE v4.0.2.
  * - Ganti password akun operator ini (Supabase Auth updateUser).
- * - Kelola daftar operator (admins): tambah via email akun yang SUDAH terdaftar
- *   (akun dibuat lewat halaman login operator → tombol daftar), aktif/nonaktif.
+ * - Daftar operator TIDAK bisa dikelola dari aplikasi (ditutup demi keamanan):
+ *   akun baru hanya dibuat lewat Supabase Dashboard (Authentication → Users + tabel admins).
  * - Tabel poin final + tautan layar publik.
  */
 import { useEffect, useState } from "react";
-import { sb, sbErrorText } from "@/lib/supabase";
-import { addOperatorByEmail, setOperatorActive, updateEvent } from "@/lib/operatorActions";
+import { sb } from "@/lib/supabase";
+import { updateEvent } from "@/lib/operatorActions";
 import { copyToClipboard } from "@/lib/csv";
 import { useEventData } from "@/lib/eventContext";
-import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { friendlyError } from "@/lib/errors";
 
-interface AdminRow {
-  uid: string;
-  email?: string | null;
-  active?: boolean;
-}
-
 export default function SettingsTab({ actor, eventId }: { actor: string; eventId: string }) {
   const { event } = useEventData();
-  const modal = useModal();
   const toast = useToast();
 
-  const [admins, setAdmins] = useState<AdminRow[]>([]);
-  const [newEmail, setNewEmail] = useState("");
   const [newPass, setNewPass] = useState("");
   const [curPass, setCurPass] = useState("");
   const [newPass2, setNewPass2] = useState("");
   const [points, setPoints] = useState<number[]>([7, 5, 4, 3, 2, 1]);
-
-  const fetchAdmins = async () => {
-    const { data, error } = await sb().from("admins").select("uid, email, active").order("created_at");
-    if (error) return toast("error", sbErrorText(error));
-    setAdmins((data ?? []) as AdminRow[]);
-  };
-
-  useEffect(() => {
-    void fetchAdmins();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   useEffect(() => {
     if (event?.pointsTable?.length) setPoints(event.pointsTable);
@@ -69,34 +48,6 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
       toast("success", "Password operator diganti");
     } catch (e) {
       toast("error", (e as Error).message);
-    }
-  };
-
-  const doAddOperator = async () => {
-    if (!newEmail.trim()) return toast("warn", "Isi email akun yang sudah terdaftar");
-    try {
-      await addOperatorByEmail(actor, newEmail);
-      setNewEmail("");
-      toast("success", "Operator ditambahkan");
-      await fetchAdmins();
-    } catch (e) {
-      toast("error", friendlyError(e));
-    }
-  };
-
-  const doToggleOperator = async (a: AdminRow) => {
-    const ok = await modal.confirm({
-      title: a.active ? "Nonaktifkan operator?" : "Aktifkan operator?",
-      message: `${a.email ?? a.uid} ${a.active ? "tidak bisa masuk sampai diaktifkan lagi." : "bisa masuk lagi sebagai operator."}`,
-      confirmLabel: a.active ? "Nonaktifkan" : "Aktifkan",
-    });
-    if (!ok) return;
-    try {
-      await setOperatorActive(actor, eventId, a.uid, !a.active);
-      await fetchAdmins();
-      toast("success", a.active ? "Operator dinonaktifkan" : "Operator diaktifkan");
-    } catch (e) {
-      toast("error", friendlyError(e));
     }
   };
 
@@ -126,41 +77,15 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
         </button>
       </section>
 
-      {/* Operator */}
+      {/* Keamanan operator (info) */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
-        <h2 className="text-base font-extrabold text-slate-900">Operator</h2>
-        <p className="mt-1 text-xs text-slate-500">
-          Untuk menambah operator: akun baru DAFTAR dulu lewat halaman login operator (tombol &quot;Belum punya akun?&quot;) —
-          lalu tambahkan emailnya di sini. Akun pertama otomatis menjadi admin.
+        <h2 className="text-base font-extrabold text-slate-900">Keamanan Operator</h2>
+        <p className="mt-1 text-sm text-slate-600">
+          Pendaftaran mandiri sudah <b>ditutup</b>: tidak ada tombol daftar di halaman login dan tidak ada menu
+          penambahan operator di aplikasi. Satu-satunya cara masuk adalah email + password operator yang sudah
+          terdaftar di Supabase. Untuk menambah/menghapus operator, lakukan lewat <b>Supabase Dashboard →
+          Authentication → Users</b> dan tabel <code className="rounded bg-slate-100 px-1 font-mono text-xs">admins</code>.
         </p>
-        <div className="mt-2 space-y-2">
-          {admins.map((a) => (
-            <div key={a.uid} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-2.5">
-              <div className="text-sm font-semibold">{a.email ?? a.uid}</div>
-              <div className="flex items-center gap-2">
-                <span className={`rounded-full px-2 py-0.5 text-xs font-extrabold ${a.active ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-500"}`}>
-                  {a.active ? "aktif" : "nonaktif"}
-                </span>
-                <button
-                  onClick={() => void doToggleOperator(a)}
-                  className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold hover:bg-slate-50"
-                >
-                  {a.active ? "Nonaktifkan" : "Aktifkan"}
-                </button>
-              </div>
-            </div>
-          ))}
-          {admins.length === 0 && <p className="py-2 text-center text-sm text-slate-500">Memuat daftar operator…</p>}
-        </div>
-        <div className="mt-3 flex flex-wrap items-end gap-2">
-          <div className="min-w-[220px] flex-1">
-            <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Email akun terdaftar</label>
-            <input value={newEmail} onChange={(e) => setNewEmail(e.target.value)} className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-brand-600" placeholder="mis. juri2@email.com" />
-          </div>
-          <button onClick={doAddOperator} className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-extrabold text-white hover:bg-emerald-700">
-            Tambah Operator
-          </button>
-        </div>
       </section>
 
       {/* Tabel poin */}

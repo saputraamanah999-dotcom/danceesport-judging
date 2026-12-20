@@ -1,9 +1,10 @@
 "use client";
 
 /**
- * Login operator — SUPABASE AUTH v4.0 (pengganti Firebase Auth).
- * Email/password; akun PERTAMA otomatis menjadi admin (klaim via RPC claim_admin).
- * Bila sudah ada admin lain, akun baru ditambahkan admin aktif lewat tab Pengaturan.
+ * Login operator — SUPABASE AUTH v4.0.2 (pengganti Firebase Auth).
+ * HANYA LOGIN: tidak ada pendaftaran mandiri. Akun operator dibuat/atur
+ * langsung di Supabase Dashboard (Authentication → Users) dan didaftarkan
+ * ke tabel admins, sehingga orang lain tidak bisa mendaftar sendiri.
  */
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
@@ -15,7 +16,7 @@ function authErrorToText(message: string): string {
   const m = message ?? "";
   if (/invalid login credentials/i.test(m)) return "Email atau password salah. Periksa lagi ketikannya.";
   if (/email not confirmed/i.test(m))
-    return "Email belum dikonfirmasi. Cek kotak masuk/spam untuk link verifikasi, ATAU matikan 'Confirm email' di Supabase Dashboard → Authentication → Sign In / Up, ATAU daftarkan ulang lewat menu 'Buat akun baru'.";
+    return "Email belum dikonfirmasi. Aktifkan akunnya lewat Supabase Dashboard → Authentication → Users (Atur → Konfirmasi email), lalu masuk lagi.";
   if (/rate limit|too many/i.test(m)) return "Terlalu banyak percobaan. Tunggu 1-2 menit, lalu coba lagi.";
   if (/signup requires a valid password/i.test(m)) return "Password minimal 6 karakter.";
   if (/Failed to fetch|network/i.test(m)) return "Koneksi internet bermasalah. Periksa jaringan lalu coba lagi.";
@@ -31,13 +32,12 @@ export default function OperatorLoginPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [claimError, setClaimError] = useState<string | null>(null);
-  const [showSignup, setShowSignup] = useState(false);
   const claims = useRef<Map<string, Promise<boolean>>>(new Map());
 
   /**
-   * Pastikan akun ini terdaftar sebagai operator (admins). Bila belum ada admin
-   * sama sekali -> klaim otomatis via RPC. Bila sudah ada -> harus ditambahkan
-   * admin aktif (atau memang sudah terdaftar).
+   * Pastikan akun ini terdaftar sebagai operator (admins). Bila tabel admins
+   * kosong sama sekali (darurat), akun pertama yang masuk boleh mengklaim;
+   * selain itu hanya akun yang sudah terdaftar di server yang lolos.
    */
   const ensureAdminDoc = (u: { id: string; email: string | null }): Promise<boolean> => {
     const existing = claims.current.get(u.id);
@@ -102,27 +102,6 @@ export default function OperatorLoginPage() {
     setBusy(false);
   };
 
-  const doSignup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setClaimError(null);
-    setBusy(true);
-    try {
-      const { data, error: err } = await sb().auth.signUp({ email: email.trim(), password });
-      if (err) {
-        setError(authErrorToText(err.message));
-      } else if (data.session) {
-        // Autoconfirm aktif: langsung ter-klaim sebagai admin pertama
-        setError(null);
-      } else {
-        setError("Akun dibuat. Cek email untuk link verifikasi (atau matikan 'Confirm email' di Supabase Dashboard → Authentication), lalu masuk di sini.");
-      }
-    } catch (err) {
-      setError(authErrorToText((err as Error).message));
-    }
-    setBusy(false);
-  };
-
   const doRetry = async () => {
     if (!user) return;
     setChecking(true);
@@ -151,8 +130,8 @@ export default function OperatorLoginPage() {
         <div className="mx-auto mt-10 w-full max-w-sm px-4 pb-16">
           <div className="rounded-2xl bg-white p-6 shadow-xl">
             <h1 className="text-xl font-extrabold text-slate-900">Login Operator</h1>
-            <p className="mt-1 text-sm text-slate-500">Pengatur utama lomba (scrutineer).</p>
-            <form onSubmit={showSignup ? doSignup : doLogin} className="mt-4 space-y-3">
+            <p className="mt-1 text-sm text-slate-500">Hanya email operator yang terdaftar di server.</p>
+            <form onSubmit={doLogin} className="mt-4 space-y-3">
               <div>
                 <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Email</label>
                 <input
@@ -185,15 +164,12 @@ export default function OperatorLoginPage() {
                 disabled={busy}
                 className="w-full rounded-xl bg-brand-600 py-3 text-sm font-extrabold text-white hover:bg-brand-700 disabled:opacity-50"
               >
-                {busy ? "Memproses..." : showSignup ? "Daftar & Klaim Operator" : "Masuk"}
+                {busy ? "Memproses..." : "Masuk"}
               </button>
             </form>
-            <button
-              onClick={() => { setShowSignup((s) => !s); setError(null); }}
-              className="mt-3 w-full text-center text-xs font-bold text-brand-700 hover:underline"
-            >
-              {showSignup ? "← Sudah punya akun? Masuk saja" : "Belum punya akun? Daftar di sini (akun pertama jadi admin)"}
-            </button>
+            <p className="mt-3 text-center text-xs text-slate-400">
+              Tidak ada pendaftaran mandiri — akun operator dibuat di Supabase Dashboard.
+            </p>
           </div>
         </div>
       ) : isAdmin === false ? (
@@ -204,9 +180,9 @@ export default function OperatorLoginPage() {
             </div>
             <h1 className="mt-3 text-lg font-extrabold text-slate-900">Akun belum jadi operator</h1>
             <p className="mt-1.5 text-sm text-slate-600">
-              {claimError ?? "Operator lain sudah terdaftar di database Supabase."} Minta admin aktif menambahkan email{" "}
-              <code className="rounded bg-slate-100 px-1 font-mono text-xs">{user.email}</code> lewat tab <b>Pengaturan → Operator</b>.
-              Bila Anda memang operator utama dan belum ada admin lain, jalankan ulang pemeriksaan.
+              {claimError ?? "Email ini tidak terdaftar sebagai operator di server Supabase."} Hanya akun yang
+              didaftarkan pengelola (tabel <code className="rounded bg-slate-100 px-1 font-mono text-xs">admins</code>)
+              yang bisa masuk ke panel operator.
             </p>
             <button
               onClick={doRetry}
