@@ -158,7 +158,7 @@ export async function addJudge(actor: string, eventId: string, name: string, pin
     .insert({
       event_id: eventId,
       name: name.trim(),
-      order,
+      ord: order,
       active: true,
       ...(allowedCategories && allowedCategories.length > 0 ? { allowed_categories: allowedCategories } : {}),
     })
@@ -531,7 +531,7 @@ export async function addParticipant(actor: string, eventId: string, catId: stri
   }
   const order = await nextParticipantOrder(catId);
   const { error } = await db.from("participants").insert({
-    event_id: eventId, category_id: catId, bib: cleanBib, name: name.trim(), order, status: "active",
+    event_id: eventId, category_id: catId, bib: cleanBib, name: name.trim(), ord: order, status: "active",
   });
   throwIfErr(error);
 }

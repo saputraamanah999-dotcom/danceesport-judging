@@ -1,6 +1,6 @@
 {
   "name": "danceesport-judging",
-  "version": "4.0.3",
+  "version": "4.0.4",
   "private": true,
   "description": "Dancesport E-Judging & Scrutineering - Next.js 14 + Firebase (Spark, tanpa Cloud Functions)",
   "scripts": {

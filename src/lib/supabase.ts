@@ -23,10 +23,13 @@ let _db: SupabaseClient | null = null;
  */
 const snakeKey = (k: string) => k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 
+/** Alias kunci model -> kolom Postgres yang tidak bisa disimpulkan dari camelCase. */
+const KEY_ALIASES: Record<string, string> = { order: "ord" };
+
 function toDbRow(row: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(row)) {
-    const key = snakeKey(k);
+    const key = KEY_ALIASES[k] ?? snakeKey(k);
     // Kolom tipe DATE tidak menerima string kosong
     out[key] = key === "date" && v === "" ? null : v;
   }
