@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { sb, sbErrorText, mapVote, mapPublished, isClient } from "@/lib/supabase";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { sb, sbErrorText, mapVote, mapRound, mapParticipant, mapPublished, isClient } from "@/lib/supabase";
 import { useEventData } from "@/lib/eventContext";
 import { computeRecallResults, computeRule10, computeRule11, pointsForPlace } from "@/lib/scoring";
 import { unlockVote, resetJudgeVotes, editJudgeVote, publishResults, unpublishResults, setActiveRound } from "@/lib/operatorActions";
@@ -11,59 +11,107 @@ import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { compareBibs, compareParticipants } from "@/lib/normalize";
 import { friendlyError } from "@/lib/errors";
-import type { EventDoc, PublishedDoc, RoundDoc, VoteDoc, CategoryDoc, WithId } from "@/lib/types";
+import type { EventDoc, PublishedDoc, RoundDoc, VoteDoc, CategoryDoc, ParticipantDoc, WithId } from "@/lib/types";
 
 export default function ResultsTab({ actor }: { actor: string }) {
-  const { eventId, event, categories, rounds, judges, participants, activeCategory, activeRound, bump } = useEventData();
+  const { eventId, event, categories, judges, activeCategory, bump } = useEventData();
   const modal = useModal();
   const toast = useToast();
 
   const [selCat, setSelCat] = useState("");
-  const [selRound, setSelRound] = useState("");
-
   useEffect(() => {
     if (!selCat && activeCategory) setSelCat(activeCategory.id);
   }, [activeCategory, selCat]);
-  useEffect(() => {
-    if (!selRound && activeRound) setSelRound(activeRound.id);
-  }, [activeRound, selRound]);
 
-  const cat = categories.find((c) => c.id === selCat) ?? null;
-  const round = rounds.find((r) => r.id === selRound) ?? null;
-  const dances = cat?.dances ?? [];
+  // DATA PER KATEGORI TERPILIH — JANGAN memakai ronde/peserta kategori aktif
+  // dari context: itulah penyebab hasil kategori A bocor ke kategori B (laporan
+  // 20/12: bib & skor sama di semua kategori, dropdown ronde tidak per kategori).
+  const [catRounds, setCatRounds] = useState<WithId<RoundDoc>[]>([]);
+  const [catParticipants, setCatParticipants] = useState<WithId<ParticipantDoc>[]>([]);
+  const [catLoading, setCatLoading] = useState(false);
+  const [selRound, setSelRound] = useState("");
 
-  // Suara ronde yang DIPILIH (bukan hanya ronde aktif): fetch lokal + realtime via bump
-  const [votes, setVotes] = useState<WithId<VoteDoc>[]>([]);
   useEffect(() => {
-    if (!eventId || !selCat || !selRound || !isClient) {
-      setVotes([]);
-      return;
-    }
+    setCatRounds([]);
+    setCatParticipants([]);
+    setSelRound("");
+    if (!eventId || !selCat || !isClient) return;
     const db = sb();
     let alive = true;
-    const fetchVotes = async () => {
-      const { data, error } = await db.from("votes").select("*").eq("category_id", selCat).eq("round_id", selRound);
+    setCatLoading(true);
+    (async () => {
+      const [r, p] = await Promise.all([
+        db.from("rounds").select("*").eq("category_id", selCat).order("index"),
+        db.from("participants").select("*").eq("category_id", selCat).eq("deleted", false).order("ord"),
+      ]);
       if (!alive) return;
+      if (r.error) console.warn(sbErrorText(r.error));
+      if (p.error) console.warn(sbErrorText(p.error));
+      const rs = ((r.data ?? []) as Record<string, unknown>[]).map(mapRound) as WithId<RoundDoc>[];
+      const ps = ((p.data ?? []) as Record<string, unknown>[]).map(mapParticipant) as WithId<ParticipantDoc>[];
+      setCatRounds(rs);
+      setCatParticipants(ps);
+      setCatLoading(false);
+      // Ronde bawaan kategori INI: yang open/live, kalau tidak ada -> ronde pertama.
+      setSelRound((prev) => {
+        if (prev && rs.some((x) => x.id === prev)) return prev;
+        const act = rs.find((x) => x.status === "open");
+        return act?.id ?? rs[0]?.id ?? "";
+      });
+    })();
+    return () => { alive = false; };
+  }, [eventId, selCat, bump.rounds ?? 0, bump.participants ?? 0]);
+
+  const cat = categories.find((c) => c.id === selCat) ?? null;
+  const round = catRounds.find((r) => r.id === selRound) ?? null;
+  const dances = cat?.dances ?? [];
+
+  // Suara utk (kategori TERPILIH, ronde TERPILIH). Dikosongkan INSTAN saat
+  // pilihan berganti — hasil lama tidak pernah sempat tampil (sumber "hang/blank").
+  const [votes, setVotes] = useState<WithId<VoteDoc>[]>([]);
+  const [votesLoading, setVotesLoading] = useState(false);
+  const votesReq = useRef(0);
+  useEffect(() => {
+    setVotes([]);
+    const req = ++votesReq.current;
+    if (!eventId || !selCat || !selRound || !isClient) { setVotesLoading(false); return; }
+    setVotesLoading(true);
+    const db = sb();
+    void (async () => {
+      const { data, error } = await db.from("votes").select("*").eq("category_id", selCat).eq("round_id", selRound);
+      if (req !== votesReq.current) return; // respons basi — pilihan sudah berganti (race guard)
+      setVotesLoading(false);
       if (error) { console.warn(sbErrorText(error)); return; }
       setVotes(((data ?? []) as Record<string, unknown>[]).map(mapVote));
-    };
-    void fetchVotes();
-    return () => { alive = false; };
-  }, [eventId, selCat, selRound, bump.votes ?? 0]);
+    })();
+  }, [eventId, selCat, selRound]);
+  // Realtime (bump): muat ulang TANPA mengosongkan tampilan (tanpa flash).
+  useEffect(() => {
+    if (!eventId || !selCat || !selRound || !isClient) return;
+    const req = ++votesReq.current;
+    void sb().from("votes").select("*").eq("category_id", selCat).eq("round_id", selRound)
+      .then(({ data, error }: { data: Record<string, unknown>[] | null; error: { message: string } | null }) => {
+        if (req !== votesReq.current) return;
+        if (error) { console.warn(sbErrorText(error)); return; }
+        setVotes((data ?? []).map(mapVote));
+      });
+  }, [bump.votes ?? 0]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const participantName = (bib: string) => participants.find((p) => p.bib === bib)?.name ?? bib;
+  const participantName = (bib: string) => catParticipants.find((p) => p.bib === bib)?.name ?? bib;
 
   // ---------------- hasil ----------------
   const recallRows = useMemo(() => {
-    if (!round || round.type === "Final") return [];
-    const activeBibs = participants.filter((p) => p.status === "active").map((p) => p.bib);
+    if (!round || round.type === "Final" || votes.length === 0) return [];
+    const activeBibs = catParticipants.filter((p) => p.status === "active").map((p) => p.bib);
     const cells = votes.map((v) => ({ judgeId: v.judgeId, dance: v.dance, recall: v.recall ?? [] }));
     return computeRecallResults(cells, activeBibs);
-  }, [round, votes, participants]);
+  }, [round, votes, catParticipants]);
 
   const finalRows = useMemo(() => {
-    if (!round || round.type !== "Final") return [];
-    const activeBibs = participants.filter((p) => p.status === "active").map((p) => p.bib);
+    // Tanpa suara: JANGAN hitung peringkat (Rule 10/11 dgn 0 juri menghasilkan
+    // semua tempat 1 "seri" — persis keluhan "semua 1 (seri)").
+    if (!round || round.type !== "Final" || votes.length === 0) return [];
+    const activeBibs = catParticipants.filter((p) => p.status === "active").map((p) => p.bib);
     const cells = votes.map((v) => ({ judgeId: v.judgeId, dance: v.dance, ranking: v.ranking ?? {} }));
     if (dances.length === 1) {
       const ranksByBib: Record<string, number[]> = {};
@@ -77,7 +125,7 @@ export default function ResultsTab({ actor }: { actor: string }) {
       return computeRule10(ranksByBib, Object.values(ranksByBib)[0]?.length ?? 0);
     }
     return computeRule11(cells, activeBibs);
-  }, [round, votes, participants, dances.length]);
+  }, [round, votes, catParticipants, dances.length]);
 
   const judgeName = (id: string) => judges.find((j) => j.id === id)?.name ?? id;
 
@@ -203,7 +251,7 @@ export default function ResultsTab({ actor }: { actor: string }) {
 
   const doPrintJudgeRecap = () => {
     if (!round) return;
-    const activeBibs = participants.filter((p) => p.status === "active").map((p) => p.bib);
+    const activeBibs = catParticipants.filter((p) => p.status === "active").map((p) => p.bib);
     const activeJudges = judges.filter((j) => j.active).sort((a, b) => a.order - b.order);
     const meta: PrintReportMeta = {
       ...printMeta(
@@ -225,9 +273,9 @@ export default function ResultsTab({ actor }: { actor: string }) {
 
   const doPrintParticipants = () => {
     const meta: PrintReportMeta = {
-      ...printMeta("DAFTAR PESERTA", cat?.name ?? "", [`Kategori: ${cat?.name ?? "-"}`, `Jumlah: ${participants.length} peserta`]),
+      ...printMeta("DAFTAR PESERTA", cat?.name ?? "", [`Kategori: ${cat?.name ?? "-"}`, `Jumlah: ${catParticipants.length} peserta`]),
       columns: ["No. Urut", "No. Dada", "Nama", "Status"],
-      rows: [...participants]
+      rows: [...catParticipants]
         .sort(compareParticipants)
         .map((p, i) => [i + 1, p.bib, p.name, p.status === "eliminated" ? `Gugur` : "Aktif"]),
     };
@@ -285,7 +333,7 @@ export default function ResultsTab({ actor }: { actor: string }) {
         </select>
         <select value={selRound} onChange={(e) => setSelRound(e.target.value)} className="rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold outline-none">
           <option value="">(pilih ronde)</option>
-          {rounds.map((r) => (
+          {catRounds.map((r) => (
             <option key={r.id} value={r.id}>Ronde {r.index} — {r.type} ({r.status})</option>
           ))}
         </select>
@@ -306,7 +354,17 @@ export default function ResultsTab({ actor }: { actor: string }) {
       </section>
 
       {/* Tabel hasil */}
-      {round && (
+      {catLoading && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm font-bold text-slate-500 shadow-card">
+          Memuat ronde &amp; peserta kategori terpilih…
+        </section>
+      )}
+      {!catLoading && round && votesLoading && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-3 text-center text-xs font-bold text-slate-500 shadow-card">
+          Memuat nilai ronde ini…
+        </section>
+      )}
+      {!catLoading && round && (
         <section className="print-block overflow-x-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-card">
           <h2 className="text-base font-extrabold text-slate-900">
             Hasil — {cat?.name} · Ronde {round.index} {round.type}
