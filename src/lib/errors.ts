@@ -6,7 +6,7 @@
 export function friendlyError(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e ?? "");
   if (/relation .* does not exist|PGRST205|schema cache/i.test(raw)) {
-    return "Tabel database belum ada — jalankan supabase_setup.sql SEKALI di Supabase Dashboard → SQL Editor (tombol Salin SQL Setup ada di tab Debug).";
+    return "Tabel database belum terbaca. Bila SQL setup SUDAH dijalankan: ini cache API Supabase yang belum segar — tunggu ±1 menit, lalu tekan ⟳ Muat Ulang atau coba lagi. Bila belum: jalankan supabase_setup.sql sekali di Dashboard → SQL Editor (tombol Salin SQL Setup ada di tab Debug)."
   }
   if (/permission denied|row-level security|42501/i.test(raw)) {
     return "Akses ditolak oleh keamanan (RLS). Pastikan sudah masuk sebagai operator (admin) atau juri dengan sesi aktif.";

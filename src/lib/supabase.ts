@@ -196,7 +196,7 @@ export function sbErrorText(e: { message?: string; code?: string; details?: stri
   const msg = e.message ?? "";
   const code = e.code ?? "";
   if (/relation .* does not exist|PGRST205/i.test(msg + code)) {
-    return "Tabel belum dibuat di Supabase — jalankan supabase_setup.sql di SQL Editor (lihat tab Debug).";
+    return "Tabel database belum terbaca. Bila SQL setup sudah dijalankan: cache API Supabase belum segar — tunggu ±1 menit lalu tekan Muat Ulang / coba lagi. Bila belum: jalankan supabase_setup.sql di Dashboard → SQL Editor (lihat tab Debug)."
   }
   if (/Failed to fetch|fetch failed|network/i.test(msg)) {
     return "Koneksi internet bermasalah atau Supabase tidak terjangkau. Coba lagi sebentar.";

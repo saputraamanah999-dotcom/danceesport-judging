@@ -72,7 +72,7 @@ export function buildReportHtml(meta: PrintReportMeta): string {
     <h1>Dancesport E-Judging &amp; Scrutineering</h1>
     <div class="sub">${esc(meta.eventName)}</div>
     ${head ? `<div class="meta">${head}</div>` : ""}
-    <div class="meta">Cloud Firestore Real-Time — danceeco-650ec</div>
+    <div class="meta">Supabase Real-Time</div>
   </div>
   <div class="doc-title">${esc(meta.title)}${meta.subtitle ? ` — ${esc(meta.subtitle)}` : ""}</div>
   ${meta.infos && meta.infos.length ? `<div class="meta" style="margin-bottom:4px">${meta.infos.map((i) => esc(i)).join(" &nbsp;·&nbsp; ")}</div>` : ""}
