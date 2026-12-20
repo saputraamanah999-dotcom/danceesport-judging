@@ -840,13 +840,19 @@ export async function performElimination(
     const failed = result.checks.filter((c) => !c.ok).map((c) => `${c.label}${c.detail ? ` (${c.detail})` : ""}`);
     err(`Eliminasi ditolak: ${failed.join("; ")}`);
   }
-  const advanced = result.advancingPreview ?? [];
-  const nextType = nextRoundType(round.type);
+  // FINAL: TIDAK ada yang gugur — semua finalis tetap aktif, peringkat dihitung
+  // dari Rule 10/11 (skating) di tab Hasil. Bug lama: advancingPreview null ->
+  // daftar kosong dikirim -> SEMUA finalis tergugurkan.
+  const isFinal = round.type === "Final";
+  const advanced = isFinal
+    ? data.participants.filter((p) => p.status === "active").map((p) => p.bib)
+    : result.advancingPreview ?? [];
+  const nextType = isFinal ? null : nextRoundType(round.type);
   const { data: rpcData, error } = await db.rpc("apply_round_result", {
     p_event_id: eventId,
     p_category_id: catId,
     p_round_id: data.round.id,
-    p_mode: "eliminate",
+    p_mode: isFinal ? "advance_all" : "eliminate",
     p_advancing: advanced,
     p_next_type: nextType,
     p_next_quota: nextType ? suggestQuota(nextType, advanced.length) : null,

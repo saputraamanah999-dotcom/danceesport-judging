@@ -35,7 +35,7 @@ import { friendlyError } from "@/lib/errors";
 import type { CategoryDoc, DanceDoc, WithId } from "@/lib/types";
 
 export default function CategoriesTab({ actor }: { actor: string }) {
-  const { eventId, categories, event, eventDances, activeCategory } = useEventData();
+  const { eventId, categories, event, eventDances, activeCategory, refreshAll } = useEventData();
   const modal = useModal();
   const toast = useToast();
   const [search, setSearch] = useState("");
@@ -178,6 +178,7 @@ export default function CategoriesTab({ actor }: { actor: string }) {
         return n;
       });
       toast("success", "Kategori dihapus");
+      void refreshAll();
     } catch (e) {
       toast("error", friendlyError(e));
     }
@@ -208,6 +209,8 @@ export default function CategoriesTab({ actor }: { actor: string }) {
     setSelected(new Set());
     setBusyId(null);
     toast(rejected ? "warn" : "success", `${deleted} dihapus${rejected ? `, ${rejected} ditolak (sudah ada suara)` : ""}`);
+  
+    void refreshAll();
   };
 
   const doActivate = async (id: string, cname: string) => {

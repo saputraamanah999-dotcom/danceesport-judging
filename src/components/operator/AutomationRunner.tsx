@@ -41,7 +41,7 @@ interface StagedRun {
 }
 
 export default function AutomationRunner({ actor }: { actor: string }) {
-  const { eventId, event, activeCategory, activeRound, judges, votes, participants } = useEventData();
+  const { eventId, event, activeCategory, activeRound, judges, votes, participants, refreshAll } = useEventData();
   const toast = useToast();
   const running = useRef(false);
   const failed = useRef<Record<string, number>>({});
@@ -143,10 +143,12 @@ export default function AutomationRunner({ actor }: { actor: string }) {
           const res = await performElimination(actor, eventId, activeCategory!.id, staged.payload, event?.autoTieResolution ?? "all");
           nextRoundId = res.nextRoundId;
           toast("success", `Gugur otomatis: ${res.advanced.length} lolos, ${res.eliminated.length} gugur`);
+          void refreshAll();
         } else {
           const res = await advanceAllParticipants(actor, eventId, activeCategory!.id, staged.payload);
           nextRoundId = res.nextRoundId;
           toast("success", `Lanjutkan otomatis: ${res.advanced.length} peserta lanjut tanpa eliminasi`);
+          void refreshAll();
         }
         // 3. GO-LIVE ronde berikutnya — semua tablet juri otomatis pindah tanpa refresh
         if (staged.goToNext && nextRoundId) {

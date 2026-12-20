@@ -33,7 +33,7 @@ export interface EvalCheck {
   detail?: string;
 }
 
-export type TieResolution = "all" | "eliminate" | "manual";
+export type TieResolution = "auto" | "all" | "eliminate" | "manual";
 
 export interface EvalResult {
   checks: EvalCheck[];
@@ -139,7 +139,17 @@ export function evaluateElimination(input: {
   let resolved = tieBibs.length === 0;
   let eliminating: string[] | null =
     tieBibs.length === 0 && advancing !== null ? activeBibs.filter((b) => !advancing!.includes(b)) : null;
-  if (tieBibs.length > 0 && resolution === "all") {
+  if (tieBibs.length > 0 && resolution === "auto") {
+    // DEFAULT: kuota TEPAT — yang seri di garis batas dipecah otomatis
+    // (marks sama -> no. dada terkecil yang lolos). Tidak pernah melebihi kuota.
+    const need = Math.max(0, round.quota - above.length);
+    const picked = [...tieBibs]
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      .slice(0, need);
+    advancing = [...above, ...picked];
+    eliminating = activeBibs.filter((b) => !advancing!.includes(b));
+    resolved = true;
+  } else if (tieBibs.length > 0 && resolution === "all") {
     advancing = [...above, ...tieBibs];
     eliminating = activeBibs.filter((b) => !advancing!.includes(b));
     resolved = true;

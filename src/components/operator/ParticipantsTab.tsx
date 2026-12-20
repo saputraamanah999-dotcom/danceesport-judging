@@ -19,7 +19,7 @@ import { friendlyError } from "@/lib/errors";
 import type { CategoryDoc, ParticipantDoc, RoundDoc, VoteDoc, WithId } from "@/lib/types";
 
 export default function ParticipantsTab({ actor }: { actor: string }) {
-  const { eventId, categories, activeCategory, activeRound, rounds, bump } = useEventData();
+  const { eventId, categories, activeCategory, activeRound, rounds, bump, refreshAll } = useEventData();
   const modal = useModal();
   const toast = useToast();
   const [catId, setCatId] = useState<string>("");
@@ -234,6 +234,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
         return n;
       });
       toast("success", "Peserta dihapus");
+      void refreshAll();
     } catch (e) {
       toast("error", friendlyError(e));
     }
@@ -262,6 +263,7 @@ export default function ParticipantsTab({ actor }: { actor: string }) {
     setSelected(new Set());
     setBusy(false);
     toast(rejected ? "warn" : "success", `${deleted} dihapus${rejected ? `, ${rejected} ditolak (sudah ada suara)` : ""}`);
+    void refreshAll();
   };
 
   const doShowHistory = async (p: { bib: string; name: string }) => {

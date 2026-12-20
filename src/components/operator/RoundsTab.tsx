@@ -12,7 +12,7 @@ import { useToast } from "@/components/Toast";
 import type { RoundDoc, RoundType, WithId } from "@/lib/types";
 
 export default function RoundsTab({ actor }: { actor: string }) {
-  const { eventId, categories, participants, judges, votes, rounds, event, activeCategory, activeRound } = useEventData();
+  const { eventId, categories, participants, judges, votes, rounds, event, activeCategory, activeRound, refreshAll } = useEventData();
   const modal = useModal();
   const toast = useToast();
 
@@ -65,6 +65,7 @@ export default function RoundsTab({ actor }: { actor: string }) {
     try {
       await deleteRound(actor, eventId, activeCategory!.id, r.id, `${r.index} ${r.type}`);
       toast("success", "Ronde dihapus");
+      void refreshAll();
     } catch (e) {
       toast("error", friendlyError(e));
     }
@@ -332,10 +333,10 @@ function AutomationCard({
 // ---------------------------------------------------------------------------
 
 function EliminationPanel({ actor, round }: { actor: string; round: WithId<RoundDoc> }) {
-  const { eventId, activeCategory, participants, judges, votes } = useEventData();
+  const { eventId, activeCategory, participants, judges, votes, refreshAll } = useEventData();
   const modal = useModal();
   const toast = useToast();
-  const [resolution, setResolution] = useState<TieResolution>("all");
+  const [resolution, setResolution] = useState<TieResolution>("auto");
   const [manual, setManual] = useState<Set<string>>(new Set());
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -358,11 +359,19 @@ function EliminationPanel({ actor, round }: { actor: string; round: WithId<Round
   const participantName = (bib: string) => participants.find((p) => p.bib === bib)?.name ?? bib;
 
   const doExecute = async () => {
-    const ok = await modal.confirm({
-      title: "Eksekusi eliminasi?",
-      message: `Lolos: ${ev.advancingPreview?.length ?? 0} peserta.\nGugur: ${ev.eliminatingPreview?.length ?? 0} peserta (status diganti, TIDAK dihapus).\n\nLanjutkan?`,
-      confirmLabel: "Eksekusi",
-    });
+    const ok = await modal.confirm(
+      ev.isFinal
+        ? {
+            title: "Finalisasi babak Final?",
+            message: "TIDAK ada yang gugur di Final — semua finalis tetap aktif.\nPeringkat juara dihitung otomatis (Rule 10/11) di tab Hasil & Rekap.\n\nLanjutkan?",
+            confirmLabel: "Finalisasi",
+          }
+        : {
+            title: "Eksekusi eliminasi?",
+            message: `Lolos: ${ev.advancingPreview?.length ?? 0} peserta.\nGugur: ${ev.eliminatingPreview?.length ?? 0} peserta (status diganti, TIDAK dihapus).\n\nLanjutkan?`,
+            confirmLabel: "Eksekusi",
+          },
+    );
     if (!ok) return;
     setBusy(true);
     try {
@@ -373,7 +382,10 @@ function EliminationPanel({ actor, round }: { actor: string; round: WithId<Round
         votes,
         round: { id: round.id, type: round.type, status: round.status, quota: round.quota, index: round.index },
       }, resolution, [...manual]);
-      toast("success", `Eliminasi selesai: ${res.advanced.length} lolos, ${res.eliminated.length} gugur${res.nextRoundId ? " — ronde berikutnya dibuat" : ""}`);
+      toast("success", ev.isFinal
+        ? "Final selesai — tidak ada yang gugur. Lihat peringkat juara di tab Hasil & Rekap."
+        : `Eliminasi selesai: ${res.advanced.length} lolos, ${res.eliminated.length} gugur${res.nextRoundId ? " — ronde berikutnya dibuat" : ""}`);
+      void refreshAll();
       setChecked(false);
       setManual(new Set());
     } catch (e) {
@@ -393,6 +405,7 @@ function EliminationPanel({ actor, round }: { actor: string; round: WithId<Round
     try {
       await rollbackElimination(actor, eventId, activeCategory!.id, round.id, `${round.index} ${round.type}`);
       toast("success", "Rollback berhasil");
+      void refreshAll();
     } catch (e) {
       toast("error", friendlyError(e));
     }
@@ -421,6 +434,9 @@ function EliminationPanel({ actor, round }: { actor: string; round: WithId<Round
             Seri di garis kuota (tanda {ev.cutoff}): {ev.tieBibs.map(participantName).join(", ")}
           </div>
           <div className="mt-2 flex flex-wrap gap-2 text-xs font-bold">
+            <label className="flex items-center gap-1.5">
+              <input type="radio" checked={resolution === "auto"} onChange={() => setResolution("auto")} /> Otomatis — tepat kuota (no. dada terkecil lolos)
+            </label>
             <label className="flex items-center gap-1.5">
               <input type="radio" checked={resolution === "all"} onChange={() => setResolution("all")} /> Loloskan semua yang seri
             </label>

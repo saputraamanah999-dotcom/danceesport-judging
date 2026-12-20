@@ -20,7 +20,7 @@ function isOnline(lastSeen: { seconds: number } | undefined | null): boolean {
 }
 
 export default function JudgesTab({ actor }: { actor: string }) {
-  const { eventId, judges, sessions, categories, activeCategory, activeRound, votes, event } = useEventData();
+  const { eventId, judges, sessions, categories, activeCategory, activeRound, votes, event, refreshAll } = useEventData();
   const modal = useModal();
   const toast = useToast();
   const [name, setName] = useState("");
@@ -134,6 +134,7 @@ export default function JudgesTab({ actor }: { actor: string }) {
     try {
       await deleteJudge(actor, eventId, id, jname);
       toast("success", "Juri dihapus");
+      void refreshAll();
     } catch (e) {
       toast("error", friendlyError(e));
     }

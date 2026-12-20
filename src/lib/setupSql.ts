@@ -394,6 +394,14 @@ begin
 end;
 $$;
 
+-- Realtime DELETE: kirim baris lengkap agar filter event_id di klien cocok (hapus instan).
+do $$ begin
+  for t in select lower(table_name)::regclass from information_schema.tables
+           where table_schema = 'public' and table_name in
+           ('events','judges','categories','participants','dances','rounds','votes','drafts','judge_sessions','judge_slots','event_pins','published','admins')
+  loop execute format('alter table %s replica identity full;', t); end loop;
+end $$;
+
 -- ROLLBACK eliminasi: kembalikan peserta gugur + hapus ronde berikutnya yang masih kosong.
 create or replace function rollback_elimination(p_round uuid)
 returns json
