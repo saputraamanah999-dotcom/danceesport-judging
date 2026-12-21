@@ -10,7 +10,7 @@
 import { sb, sbErrorText } from "./supabase";
 import { BizError } from "./errors";
 import type { User } from "@supabase/supabase-js";
-import type { JudgeDoc, WithId } from "./types";
+import type { CategoryDoc, JudgeDoc, PanelDoc, WithId } from "./types";
 
 function err(msg: string): never { throw new BizError(msg); }
 
@@ -123,22 +123,27 @@ export async function endSession(eventId: string): Promise<void> {
 export interface DraftData {
   recall: string[];
   ranking: Record<string, number>;
+  /** v4.1.0: No. dada ditandai RAGU (tidak ikut terkirim ke votes). */
+  doubt?: string[];
 }
 
 export async function saveDraft(eventId: string, catId: string, roundId: string, judgeId: string, dance: string, data: DraftData): Promise<void> {
-  const { error } = await sb().from("drafts").upsert(
-    {
-      event_id: eventId,
-      category_id: catId,
-      round_id: roundId,
-      judge_id: judgeId,
-      dance,
-      recall: data.recall,
-      ranking: data.ranking,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: "round_id,judge_id,dance" }
-  );
+  const base = {
+    event_id: eventId,
+    category_id: catId,
+    round_id: roundId,
+    judge_id: judgeId,
+    dance,
+    recall: data.recall,
+    ranking: data.ranking,
+    updated_at: new Date().toISOString(),
+  };
+  // v4.1.0: doubt disimpan di server (kolom drafts.doubt). Bila kolom belum ada
+  // (SQL migrasi belum dijalankan), ulangi TANPA doubt agar autosave tidak rusak.
+  let { error } = await sb().from("drafts").upsert({ ...base, doubt: data.doubt ?? [] }, { onConflict: "round_id,judge_id,dance" });
+  if (error && /doubt|PGRST204|schema cache/i.test(sbErrorText(error))) {
+    ({ error } = await sb().from("drafts").upsert(base, { onConflict: "round_id,judge_id,dance" }));
+  }
   throwIfErr(error);
 }
 
@@ -238,4 +243,31 @@ export function judgeAllowedCategories(j: WithId<JudgeDoc> | null | undefined): 
   const list = (j as WithId<JudgeDoc>).allowedCategories;
   if (!Array.isArray(list) || list.length === 0) return null;
   return list;
+}
+
+/** v4.1.0 Gate per kategori: kalau kategori punya panel, HANYA anggota panel
+ *  yang boleh menilai (menimpa daftar per-juri). Tanpa panel: aturan lama. */
+export function judgeCanJudgeCategory(
+  judgeId: string,
+  judge: WithId<JudgeDoc> | null | undefined,
+  cat: WithId<CategoryDoc> | null | undefined,
+  panels: WithId<PanelDoc>[]
+): boolean {
+  if (!cat) return true;
+  if (cat.panelId) {
+    const p = panels.find((x) => x.id === cat.panelId);
+    return !!p && p.memberIds.includes(judgeId);
+  }
+  const list = judgeAllowedCategories(judge);
+  return !list || list.includes(cat.id);
+}
+
+/** v4.1.0 Filter juri utk tampilan operator (Monitor/Rekap/Cetak): kalau kategori
+ *  punya panel -> hanya anggota panel; kalau tidak -> null (tanpa filter). */
+export function panelJudgeFilter(
+  cat: WithId<CategoryDoc> | null | undefined,
+  panels: WithId<PanelDoc>[]
+): string[] | null {
+  if (!cat?.panelId) return null;
+  return panels.find((p) => p.id === cat.panelId)?.memberIds ?? [];
 }

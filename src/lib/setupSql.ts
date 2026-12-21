@@ -577,4 +577,24 @@ do $$ begin alter publication supabase_realtime add table published; exception w
 -- Selesai. Sekarang: buat akun operator di halaman login (akun pertama otomatis
 -- menjadi admin), lalu gunakan aplikasi seperti biasa. Master dance & katalog
 -- kategori diimpor lewat UI (tab Kategori).
+
+-- ===================== v4.1.0: PANEL JURI + RAGU =====================
+create table if not exists panels (
+  id uuid primary key default gen_random_uuid(),
+  event_id uuid not null references events(id) on delete cascade,
+  name text not null default 'Panel',
+  member_ids jsonb not null default '[]',
+  ord int not null default 1,
+  created_at timestamptz not null default now()
+);
+create index if not exists panels_event_idx on panels (event_id);
+alter table categories add column if not exists panel_id uuid;
+alter table drafts add column if not exists doubt text[] not null default '{}';
+alter table panels enable row level security;
+drop policy if exists pn_read on panels;
+create policy pn_read on panels for select to public using (true);
+drop policy if exists pn_admin_w on panels;
+create policy pn_admin_w on panels for all to authenticated using (is_admin()) with check (is_admin());
+do $$ begin alter publication supabase_realtime add table panels; exception when duplicate_object then null; end $$;
+do $$ begin alter table panels replica identity full; exception when others then null; end $$;
 `;

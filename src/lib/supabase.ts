@@ -136,6 +136,7 @@ export function mapCategory(r: Row) {
     dances: (r.dances as string[] | null) ?? [],
     active: r.active !== false,
     sourceLines: (r.source_lines as number[] | null) ?? undefined,
+    panelId: (r.panel_id as string | null) ?? null,
     createdAt: toTs(r.created_at),
   };
 }
@@ -152,6 +153,16 @@ export function mapParticipant(r: Row) {
     createdAt: toTs(r.created_at),
     deleted: r.deleted === true,
     deletedAt: toTs(r.deleted_at),
+  };
+}
+
+export function mapPanel(r: Row) {
+  return {
+    id: String(r.id),
+    name: String(r.name ?? ""),
+    memberIds: (r.member_ids as string[] | null) ?? [],
+    order: Number(r.ord ?? 0),
+    createdAt: toTs(r.created_at),
   };
 }
 
@@ -181,7 +192,7 @@ export function mapVote(r: Row) {
   };
 }
 
-export function mapDraft(r: Row): { id: string; judgeId: string; dance: string; recall: string[]; ranking: Record<string, number>; updatedAt?: TS } {
+export function mapDraft(r: Row): { id: string; judgeId: string; dance: string; recall: string[]; ranking: Record<string, number>; doubt: string[]; updatedAt?: TS } {
   const judgeId = String(r.judge_id ?? "");
   const dance = String(r.dance ?? "");
   return {
@@ -190,6 +201,7 @@ export function mapDraft(r: Row): { id: string; judgeId: string; dance: string; 
     dance,
     recall: (r.recall as string[] | null) ?? [],
     ranking: (r.ranking as Record<string, number> | null) ?? {},
+    doubt: (r.doubt as string[] | null) ?? [],
     updatedAt: toTs(r.updated_at),
   };
 }

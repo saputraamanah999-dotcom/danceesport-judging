@@ -10,11 +10,11 @@
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  sb, mapEvent, mapJudge, mapCategory, mapParticipant, mapRound, mapVote, mapDraft,
+  sb, mapEvent, mapPanel, mapJudge, mapCategory, mapParticipant, mapRound, mapVote, mapDraft,
   mapSession, mapSlot, mapDance, mapPublished, sbErrorText,
 } from "./supabase";
 import type {
-  EventDoc, JudgeDoc, CategoryDoc, ParticipantDoc, RoundDoc, VoteDoc, VoteDraftDoc,
+  EventDoc, JudgeDoc, PanelDoc, CategoryDoc, ParticipantDoc, RoundDoc, VoteDoc, VoteDraftDoc,
   JudgeSessionDoc, JudgeSlotDoc, DanceDoc, PublishedDoc, WithId,
 } from "./types";
 
@@ -25,6 +25,7 @@ export interface EventBundle {
   event: WithId<EventDoc> | null;
   eventLoading: boolean;
   judges: WithId<JudgeDoc>[];
+  panels: WithId<PanelDoc>[];
   categories: WithId<CategoryDoc>[];
   participants: WithId<ParticipantDoc>[];
   participantsTrash: ParticipantRow[];
@@ -66,7 +67,7 @@ export function useEventData(): Ctx {
   return v;
 }
 
-const DB_TABLES = ["events", "judges", "categories", "participants", "rounds", "votes", "drafts", "judge_sessions", "judge_slots", "dances", "published"] as const;
+const DB_TABLES = ["events", "judges", "panels", "categories", "participants", "rounds", "votes", "drafts", "judge_sessions", "judge_slots", "dances", "published"] as const;
 
 export function EventProvider({
   eventId,
@@ -83,6 +84,7 @@ export function EventProvider({
   const [event, setEvent] = useState<WithId<EventDoc> | null>(null);
   const [eventLoading, setEventLoading] = useState(true);
   const [judges, setJudges] = useState<WithId<JudgeDoc>[]>([]);
+  const [panels, setPanels] = useState<WithId<PanelDoc>[]>([]);
   const [categories, setCategories] = useState<WithId<CategoryDoc>[]>([]);
   const [participants, setParticipants] = useState<WithId<ParticipantDoc>[]>([]);
   const [participantsTrash, setParticipantsTrash] = useState<ParticipantRow[]>([]);
@@ -122,6 +124,12 @@ export function EventProvider({
     const { data, error } = await client.from("judges").select("*").eq("event_id", eventId).order("ord");
     if (error) return fail(error);
     setJudges((data ?? []).map(mapJudge) as WithId<JudgeDoc>[]);
+  }, [client, eventId, fail]);
+
+  const fetchPanels = useCallback(async () => {
+    const { data, error } = await client.from("panels").select("*").eq("event_id", eventId).order("ord");
+    if (error) return fail(error);
+    setPanels((data ?? []).map(mapPanel) as WithId<PanelDoc>[]);
   }, [client, eventId, fail]);
 
   const fetchCategories = useCallback(async () => {
@@ -221,11 +229,11 @@ export function EventProvider({
 
   const refreshAll = useCallback(async () => {
     await Promise.all([
-      fetchEvent(), fetchJudges(), fetchCategories(), fetchDances(),
+      fetchEvent(), fetchJudges(), fetchPanels(), fetchCategories(), fetchDances(),
       fetchParticipants(), fetchRounds(), fetchVotes(), fetchDrafts(),
       fetchSessions(), fetchSlot(), fetchPublished(),
     ]);
-  }, [fetchEvent, fetchJudges, fetchCategories, fetchDances, fetchParticipants, fetchRounds, fetchVotes, fetchDrafts, fetchSessions, fetchSlot, fetchPublished]);
+  }, [fetchEvent, fetchJudges, fetchPanels, fetchCategories, fetchDances, fetchParticipants, fetchRounds, fetchVotes, fetchDrafts, fetchSessions, fetchSlot, fetchPublished]);
 
   const refreshRoundData = useCallback(async (catId: string, roundId: string) => {
     const prevCat = catRef.current;
@@ -317,7 +325,7 @@ export function EventProvider({
     () => ({
       eventId, scope, judgeId, uid,
       event, eventLoading,
-      judges, categories, participants, participantsTrash, rounds, votes, drafts,
+      judges, panels, categories, participants, participantsTrash, rounds, votes, drafts,
       sessions, judgeSlot, eventDances, published,
       activeCategory, activeRound,
       loading: eventLoading && !connError,
@@ -326,7 +334,7 @@ export function EventProvider({
       refreshAll,
       refreshRoundData,
     }),
-    [eventId, scope, judgeId, uid, event, eventLoading, judges, categories, participants,
+    [eventId, scope, judgeId, uid, event, eventLoading, judges, panels, categories, participants,
       participantsTrash, rounds, votes, drafts, sessions, judgeSlot, eventDances, published,
       activeCategory, activeRound, connError, bump, refreshAll, refreshRoundData]
   );

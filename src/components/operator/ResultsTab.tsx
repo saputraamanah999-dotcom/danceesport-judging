@@ -5,6 +5,7 @@ import { sb, sbErrorText, mapVote, mapRound, mapParticipant, mapPublished, isCli
 import { useEventData } from "@/lib/eventContext";
 import { computeRecallResults, computeRule10, computeRule11, pointsForPlace } from "@/lib/scoring";
 import { unlockVote, resetJudgeVotes, editJudgeVote, publishResults, unpublishResults, setActiveRound } from "@/lib/operatorActions";
+import { panelJudgeFilter } from "@/lib/judgeActions";
 import { buildCsv, downloadText, copyToClipboard } from "@/lib/csv";
 import { openPrintReport, downloadExcel, type PrintReportMeta } from "@/lib/printReport";
 import { useModal } from "@/components/Modal";
@@ -15,7 +16,7 @@ import { buildZip, strToU8, downloadBlob, type ZipEntry } from "@/lib/zip";
 import type { EventDoc, PublishedDoc, RoundDoc, VoteDoc, CategoryDoc, ParticipantDoc, WithId } from "@/lib/types";
 
 export default function ResultsTab({ actor }: { actor: string }) {
-  const { eventId, event, categories, judges, activeCategory, bump } = useEventData();
+  const { eventId, event, categories, judges, panels, activeCategory, bump } = useEventData();
   const modal = useModal();
   const toast = useToast();
 
@@ -341,10 +342,12 @@ export default function ResultsTab({ actor }: { actor: string }) {
   // BAGIAN 3 (v4.0.9): blok tanda tangan = juri yang MENILAI kategori+ronde ini
   // (fallback: semua juri aktif). Watermark diagonal = teks Pengaturan, fallback nama event.
   const signatureJudges = useMemo(() => {
-    const act = judges.filter((j) => j.active).sort((a, b) => a.order - b.order);
+    const panelIds = panelJudgeFilter(cat, panels);
+    const base = panelIds ? judges.filter((j) => panelIds.includes(j.id)) : judges;
+    const act = base.filter((j) => j.active).sort((a, b) => a.order - b.order);
     const voted = act.filter((j) => votes.some((v) => v.judgeId === j.id));
     return (voted.length > 0 ? voted : act).map((j) => j.name);
-  }, [judges, votes]);
+  }, [judges, panels, votes, cat]);
 
   const doPrintResults = () => {
     if (!round) return;
@@ -370,7 +373,11 @@ export default function ResultsTab({ actor }: { actor: string }) {
   const doPrintJudgeRecap = () => {
     if (!round) return;
     const activeBibs = catParticipants.filter((p) => p.status === "active").map((p) => p.bib);
-    const activeJudges = judges.filter((j) => j.active).sort((a, b) => a.order - b.order);
+    // v4.1.0: rekap hanya juri dari panel kategori terpilih (bila ada panel)
+    const panelIds = panelJudgeFilter(cat, panels);
+    const activeJudges = judges
+      .filter((j) => j.active && (!panelIds || panelIds.includes(j.id)))
+      .sort((a, b) => a.order - b.order);
     const meta: PrintReportMeta = {
       ...printMeta(
         "REKAP PENILAIAN JURI",

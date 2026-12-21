@@ -990,3 +990,43 @@ export async function repairCounters(actor: string, eventId: string): Promise<{ 
   }
   return { categories: changes, participants: partChanges };
 }
+
+/** ===================== v4.1.0: PANEL JURI ===================== */
+
+export async function addPanel(actor: string, eventId: string, name: string, order: number): Promise<string> {
+  if (!name.trim()) err("Nama panel wajib diisi");
+  const { data, error } = await sb()
+    .from("panels")
+    .insert({ event_id: eventId, name: name.trim(), member_ids: [], ord: order })
+    .select("id")
+    .single();
+  throwIfErr(error);
+  return String((data as { id: string }).id);
+}
+
+export async function updatePanel(
+  actor: string,
+  eventId: string,
+  panelId: string,
+  patch: { name?: string; memberIds?: string[]; order?: number }
+) {
+  const row: Record<string, unknown> = {};
+  if (patch.name !== undefined) row.name = patch.name;
+  if (patch.memberIds !== undefined) row.member_ids = patch.memberIds;
+  if (patch.order !== undefined) row.ord = patch.order;
+  const { error } = await sb().from("panels").update(row).eq("id", panelId);
+  throwIfErr(error);
+}
+
+export async function deletePanel(actor: string, eventId: string, panelId: string) {
+  const { error: e1 } = await sb().from("categories").update({ panel_id: null }).eq("panel_id", panelId);
+  throwIfErr(e1);
+  const { error } = await sb().from("panels").delete().eq("id", panelId);
+  throwIfErr(error);
+}
+
+export async function assignPanelToCategories(actor: string, eventId: string, panelId: string | null, categoryIds: string[]) {
+  if (categoryIds.length === 0) return;
+  const { error } = await sb().from("categories").update({ panel_id: panelId }).in("id", categoryIds);
+  throwIfErr(error);
+}

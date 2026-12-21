@@ -17,6 +17,7 @@ import { useModal } from "@/components/Modal";
 import { useFullscreen, useWakeLock } from "@/hooks/useWakeLock";
 import { compareParticipants } from "@/lib/normalize";
 import { applyRankPick, removeRankAt, dragRankTo } from "@/lib/rankSwap";
+import { tapRecallBib, tapDoubtBib, swapDoubtWithSelected } from "@/lib/recallFlow";
 import type { JudgeDoc, WithId } from "@/lib/types";
 
 interface Props {
@@ -34,7 +35,7 @@ export default function JudgeTablet({ eventId, judgeId, judgeName }: Props) {
 }
 
 function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
-  const { event, categories, participants, rounds, votes, drafts, activeCategory, activeRound, eventLoading, judges, judgeSlot, eventDances, connError, sessions, uid, refreshAll } = useEventData();
+  const { event, categories, participants, rounds, votes, drafts, activeCategory, activeRound, eventLoading, judges, panels, judgeSlot, eventDances, connError, sessions, uid, refreshAll } = useEventData();
   const toast = useToast();
   const modal = useModal();
   const { active: wakeActive, toggle: toggleWake } = useWakeLock();
@@ -49,7 +50,9 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
   // ---- Kategori tugas juri (operator mengatur per juri; kosong = semua) ----
   const myJudge: WithId<JudgeDoc> | undefined = judges.find((j) => j.id === judgeId);
   const allowedCats = judgeAllowedCategories(myJudge ?? null);
-  const notMyCategory = !!(activeCategory && allowedCats && !allowedCats.includes(activeCategory.id));
+  // v4.1.0: kategori dgn panel -> HANYA anggota panel yang boleh menilai (menimpa daftar per-juri)
+  const panelBlocked = !!(activeCategory?.panelId && !panels.find((p) => p.id === activeCategory.panelId)?.memberIds.includes(judgeId ?? ""));
+  const notMyCategory = panelBlocked || !!(activeCategory && allowedCats && !allowedCats.includes(activeCategory.id));
 
   // Master dance per event: hanya dance AKTIF yang tampil; fallback ke dance kategori
   const activeDanceCodes = useMemo(() => {
@@ -111,6 +114,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
       // dansa ini sudah terkirim: tampilkan isi suara terkunci (hanya baca)
       setRecall(new Set(lockedVote.recall ?? []));
       setRanking(lockedVote.ranking ?? {});
+      setDoubt(new Set());
       return;
     }
     let alive = true;
@@ -123,6 +127,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
         setRestoredMsg(`Dipulihkan: ${count} peserta dipulihkan dari perangkat ini`);
         setRecall(new Set(local.recall ?? []));
         setRanking(local.ranking ?? {});
+        setDoubt(new Set(local.doubt ?? []));
         dirtyRef.current = true; // akan di-autosave (menimpa remote yang lebih lama)
       }
     })();
@@ -141,6 +146,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     if (!lockedVote) return;
     setRecall(new Set(lockedVote.recall ?? []));
     setRanking(lockedVote.ranking ?? {});
+    setDoubt(new Set());
     setRestoredMsg(null); // data Supabase (terkirim) menang atas cadangan perangkat
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dance, lockedVoteTs]);
@@ -153,6 +159,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
       appliedRemoteRef.current = remoteTs;
       setRecall(new Set(remoteDraft.recall ?? []));
       setRanking(remoteDraft.ranking ?? {});
+      setDoubt(new Set(remoteDraft.doubt ?? []));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [remoteTs]);
@@ -192,18 +199,39 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
 
   const tapRecall = (bib: string) => {
     if (locked || needConfirm || takenOver || notMyCategory) return;
-    const next = new Set(recall);
-    if (next.has(bib)) next.delete(bib);
-    else {
-      if (quota > 0 && next.size >= quota) {
-        toast("warn", `Batas pilihan = kuota (${quota}). Lepas salah satu dulu.`);
-        return;
-      }
-      next.add(bib);
+    // MODE "?": tandai / lepas RAGU. Hijau -> ragu melepas pilihan; ragu -> netral.
+    if (raguMode) {
+      const st = tapDoubtBib({ selected: [...recall], doubt: [...doubt] }, bib);
+      setRecall(new Set(st.selected));
+      setDoubt(new Set(st.doubt));
+      persistRecall(new Set(st.selected), new Set(st.doubt));
+      return;
     }
-    setRecall(next);
-    dirtyRef.current = true;
-    persist({ recall: [...next], ranking });
+    // MODE TUKAR (kuota penuh): kartu ragu sudah dipilih, tunggu kartu hijau pengganti
+    if (swapSrc) {
+      if (recall.has(bib) && bib !== swapSrc) {
+        const st = swapDoubtWithSelected({ selected: [...recall], doubt: [...doubt] }, swapSrc, bib);
+        setRecall(new Set(st.selected));
+        setDoubt(new Set(st.doubt));
+        persistRecall(new Set(st.selected), new Set(st.doubt));
+        toast("success", `Ditukar: No. ${swapSrc} jadi HIJAU, No. ${bib} jadi RAGU`);
+      }
+      setSwapSrc(null);
+      return;
+    }
+    const res = tapRecallBib({ selected: [...recall], doubt: [...doubt] }, bib, quota);
+    if (res.notice === "full") {
+      if (doubt.has(bib)) {
+        setSwapSrc(bib);
+        toast("warn", `Kuota penuh — ketuk kartu HIJAU yang mau ditukar dengan No. ${bib}`);
+      } else {
+        toast("warn", `Batas pilihan = kuota (${quota}). Pakai mode RAGU utk menukar, atau lepas salah satu.`);
+      }
+      return;
+    }
+    setRecall(new Set(res.next.selected));
+    setDoubt(new Set(res.next.doubt));
+    persistRecall(new Set(res.next.selected), new Set(res.next.doubt));
   };
 
   // ---- V3.3.1: BABAK FINAL = PEMILIHAN PERINGKAT LANGSUNG ----
@@ -211,6 +239,17 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
   // aktif). Peringkat yang sudah dipakai peserta lain dinonaktifkan (tampak milik
   // siapa), peringkat milik peserta ini disorot, bisa dihapus lewat tombol khusus.
   const [rankPickerBib, setRankPickerBib] = useState<string | null>(null);
+
+  // ---- v4.1.0 FITUR 1: TANDA RAGU (ronde pilih-lolos) ----
+  // Tiga status: hijau = terpilih, ragu = abu+"?" (TIDAK ikut terkirim), netral.
+  const [doubt, setDoubt] = useState<Set<string>>(new Set());
+  const [raguMode, setRaguMode] = useState(false);
+  const [swapSrc, setSwapSrc] = useState<string | null>(null);
+
+  const persistRecall = (sel: Set<string>, dbt: Set<string>) => {
+    dirtyRef.current = true;
+    persist({ recall: [...sel], ranking, doubt: [...dbt] });
+  };
 
   const tapRank = (bib: string) => {
     if (locked || needConfirm || takenOver || notMyCategory) return;
@@ -289,8 +328,11 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     if (!ok) return;
     setRecall(new Set());
     setRanking({});
+    setDoubt(new Set());
+    setRaguMode(false);
+    setSwapSrc(null);
     dirtyRef.current = true;
-    persist({ recall: [], ranking: {} }, true);
+    persist({ recall: [], ranking: {}, doubt: [] }, true);
     if (roundId && dance) void clearBackup(eventId, roundId, judgeId, dance);
   };
 
@@ -310,7 +352,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     });
     if (!ok) return;
     try {
-      const data: DraftData = { recall: [...recall], ranking };
+      const data: DraftData = { recall: [...recall], ranking, doubt: [...doubt] };
       if (debounceRef.current) clearTimeout(debounceRef.current);
       dirtyRef.current = false;
       await saveDraft(eventId, activeCategory.id, roundId, judgeId, dance, data);
@@ -456,9 +498,13 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
 
       {/* Grid peserta */}
       <main className="mx-auto w-full max-w-3xl flex-1 px-3 pb-40 pt-3">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+        <div className="min-w-0 flex-1">
         <div className="grid grid-cols-3 gap-3 sm:grid-cols-4">
           {sortedParts.map((p) => {
             const picked = isFinal ? !!ranking[p.bib] : recall.has(p.bib);
+            const isDoubt = !isFinal && doubt.has(p.bib);
+            const isSwapSrc = swapSrc === p.bib;
             const flashing = flashBibs.includes(p.bib);
             const isDragSrc = dragFrom === p.bib;
             const isDragTarget = !!dragFrom && !isDragSrc;
@@ -472,15 +518,27 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
                 onPointerCancel={endPress}
                 onContextMenu={(e) => e.preventDefault()}
                 disabled={locked || needConfirm || roundClosed || takenOver || notMyCategory}
-                className={`flex min-h-[96px] select-none flex-col items-center justify-center rounded-2xl border-[2.5px] px-2 py-3 transition active:scale-95 disabled:opacity-50 ${
-                  picked ? "border-emerald-500 bg-emerald-50 text-emerald-800 shadow-md" : "border-slate-300 bg-white text-slate-700"
+                className={`flex min-h-[96px] select-none flex-col items-center justify-center rounded-2xl px-2 py-3 transition active:scale-95 disabled:opacity-50 ${
+                  isFinal ? "border-[2.5px]" : "border-[3px]"
+                } ${
+                  picked
+                    ? "border-emerald-600 bg-emerald-100 text-emerald-900 shadow-md"
+                    : isDoubt
+                      ? "border-dashed border-slate-500 bg-slate-200/60 text-slate-700"
+                      : "border-slate-300 bg-white text-slate-700"
                 } ${flashing ? "ring-4 ring-emerald-400 animate-pulse" : ""} ${
                   isDragSrc ? "scale-105 border-amber-500 ring-4 ring-amber-400 bg-amber-50" : ""
-                } ${isDragTarget && picked ? "border-amber-300 ring-2 ring-amber-200" : ""}`}
+                } ${isDragTarget && picked ? "border-amber-300 ring-2 ring-amber-200" : ""} ${
+                  isSwapSrc ? "scale-105 border-amber-500 ring-4 ring-amber-400" : ""
+                } ${raguMode && !isFinal ? "ring-2 ring-amber-300" : ""}`}
               >
                 <span className="text-3xl font-extrabold tracking-tight">{p.bib}</span>
                 {isFinal && ranking[p.bib] ? (
                   <span className="mt-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-xs font-extrabold text-white">Rank {ranking[p.bib]}</span>
+                ) : isDoubt ? (
+                  <span className="mt-1 flex items-center gap-1 rounded-full bg-slate-700 px-2 py-0.5 text-[10px] font-black uppercase text-white">
+                    <span className="grid h-3.5 w-3.5 place-items-center rounded-full bg-amber-400 text-[9px] text-slate-900">?</span> ragu
+                  </span>
                 ) : showNames ? (
                   <span className="mt-1 max-w-full truncate text-xs font-semibold text-slate-500">{p.name}</span>
                 ) : null}
@@ -493,13 +551,72 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
             Belum ada peserta aktif pada kategori ini.
           </div>
         )}
+        </div>
+        <aside className="w-full shrink-0 lg:w-64">
+          {isFinal ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-slate-900">Urutan Peringkat</h3>
+                <span className="rounded-md bg-slate-800 px-1.5 py-0.5 text-[10px] font-black text-white">1 = teratas</span>
+              </div>
+              <div className="mt-2 flex flex-wrap gap-1.5 lg:flex-col lg:flex-nowrap">
+                {Array.from({ length: sortedParts.length }, (_, i) => i + 1).map((r) => {
+                  const bib = sortedParts.find((x) => ranking[x.bib] === r)?.bib ?? "";
+                  return (
+                    <div key={r} className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 ${bib ? "border-emerald-300 bg-emerald-50" : "border-dashed border-slate-300 bg-slate-50"}`}>
+                      <span className="grid h-6 w-6 place-items-center rounded-md bg-slate-800 text-[11px] font-black text-white">{r}</span>
+                      <span className={`text-sm font-extrabold ${bib ? "text-slate-900" : "text-slate-300"}`}>{bib || "—"}</span>
+                      {r < sortedParts.length && <span className="hidden text-slate-400 lg:inline">↓</span>}
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="mt-2 text-[10px] font-semibold leading-snug text-slate-500">
+                Kotak mengikuti pilihan juri ini secara langsung (tap-swap &amp; geser). Tanpa data juri lain.
+              </p>
+            </div>
+          ) : (
+            <div className="rounded-2xl border-2 border-dashed border-amber-300 bg-amber-50 p-3">
+              <button
+                onClick={() => { setRaguMode((v) => !v); setSwapSrc(null); }}
+                disabled={locked || needConfirm || roundClosed || takenOver || notMyCategory}
+                className={`w-full rounded-xl px-3 py-3 text-base font-black transition active:scale-95 disabled:opacity-50 ${
+                  raguMode ? "bg-amber-500 text-white shadow-inner" : "border border-amber-300 bg-white text-amber-800"
+                }`}
+              >
+                ? {raguMode ? "MODE RAGU: AKTIF" : "Mode RAGU"}
+              </button>
+              <p className="mt-2 text-xs font-semibold leading-snug text-amber-900">
+                {raguMode
+                  ? "Ketuk peserta untuk tandai RAGU (pilihan hijau ikut dilepas). Ketuk lagi untuk lepas RAGU."
+                  : "Tekan tombol ini lalu ketuk peserta yang masih ragu. RAGU = abu-abu bergaris putus, tidak ikut terkirim & tidak dihitung."}
+              </p>
+              {doubt.size > 0 && (
+                <div className="mt-2">
+                  <div className="text-[10px] font-extrabold uppercase text-amber-700">Sedang ragu ({doubt.size})</div>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {[...doubt].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map((b) => (
+                      <span key={b} className="rounded-md border border-dashed border-slate-500 bg-white px-1.5 py-0.5 text-xs font-extrabold text-slate-700">{b}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {swapSrc && (
+                <p className="mt-2 rounded-lg bg-amber-100 px-2 py-1.5 text-xs font-bold text-amber-900">
+                  TUKAR: pilih kartu HIJAU pengganti untuk No. {swapSrc}
+                </p>
+              )}
+            </div>
+          )}
+        </aside>
+        </div>
         {isFinal ? (
           <p className="mt-3 text-center text-xs text-slate-500">
             <b>Penilaian akhir pakai PERINGKAT</b> — ketuk peserta → pilih peringkat. Peringkat milik peserta lain <b>langsung DITUKAR</b> saat ditap (tanpa perlu hapus dulu). Bisa juga: <b>tekan-lama</b> kartu peserta berperingkat → ketuk kartu lain untuk menukar posisi. Setiap peserta wajib punya satu peringkat sebelum Kirim.
           </p>
         ) : (
           <p className="mt-3 text-center text-xs text-slate-500">
-            Ketuk peserta untuk me-recall. Batas pilihan: <b>{quota}</b> peserta (kuota ronde).
+            Ketuk peserta untuk memilih (HIJAU tebal). Mode <b>RAGU</b> menandai peserta abu-abu "?" yang tidak ikut terkirim. Kuota: <b>{quota}</b> — saat penuh, pilih kartu RAGU lalu ketuk kartu HIJAU untuk menukar tanpa hapus.
           </p>
         )}
       </main>
@@ -568,7 +685,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur">
         <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 px-3 py-3">
           <div className="text-sm font-extrabold text-slate-700">
-            {isFinal ? `${rankedCount}/${sortedParts.length} dinomori` : `${recall.size}/${quota || "?"} dipilih`}
+            {isFinal ? `${rankedCount}/${sortedParts.length} dinomori` : `${recall.size}/${quota || "?"} dipilih${doubt.size > 0 ? ` · ${doubt.size} ragu` : ""}`}
           </div>
           <div className={`text-xs font-bold ${saveState === "error" ? "text-red-600" : saveState === "saving" ? "text-blue-600" : "text-emerald-600"}`}>
             {saveState === "error" ? "Gagal menyimpan - dicoba ulang otomatis" : saveState === "saving" ? "Menyimpan..." : "Tersimpan"}

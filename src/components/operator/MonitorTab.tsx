@@ -4,13 +4,19 @@ import { useMemo } from "react";
 import { useEventData } from "@/lib/eventContext";
 import { compareParticipants } from "@/lib/normalize";
 import { evaluateAutomation, judgesForCategory } from "@/lib/automation";
+import { panelJudgeFilter } from "@/lib/judgeActions";
 
 /** Monitor live: tabel juri x peserta realtime (draft vs terkirim). */
 export default function MonitorTab() {
-  const { event, judges, participants, votes, drafts, activeCategory, activeRound } = useEventData();
+  const { event, judges, panels, participants, votes, drafts, activeCategory, activeRound } = useEventData();
 
   const dances = activeCategory?.dances ?? [];
-  const sortedJudges = useMemo(() => [...judges].sort((a, b) => a.order - b.order), [judges]);
+  // v4.1.0: kategori dgn panel -> monitor hanya menampilkan anggota panel tsb
+  const sortedJudges = useMemo(() => {
+    const panelIds = panelJudgeFilter(activeCategory, panels);
+    const base = panelIds ? judges.filter((j) => panelIds.includes(j.id)) : judges;
+    return [...base].sort((a, b) => a.order - b.order);
+  }, [judges, panels, activeCategory]);
   // Hanya peserta AKTIF yang dipantau/dihitung (sama dengan tablet juri & hasil)
   const sortedParts = useMemo(
     () => participants.filter((p) => p.status === "active").sort(compareParticipants),

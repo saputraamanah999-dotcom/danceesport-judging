@@ -41,11 +41,20 @@ export interface JudgeDoc {
   createdAt?: TS;
 }
 
+export interface PanelDoc {
+  name: string;
+  memberIds: string[];
+  order: number;
+  createdAt?: TS;
+}
+
 export interface CategoryDoc {
   name: string;
   normalizedName: string;
   groupKey: string;
   order: number;
+  /** Panel juri yang ditugaskan utk kategori ini (kosong = aturan per-juri lama). */
+  panelId?: string | null;
   dances: string[];
   /** Kategori nonaktif disembunyikan dari pemilihan ronde aktif & tablet juri. */
   active?: boolean;
@@ -92,6 +101,8 @@ export interface VoteDraftDoc {
   dance: string;
   recall: string[];
   ranking: Record<string, number>;
+  /** No. dada ditandai RAGU oleh juri (v4.1.0). Tidak ikut terkirim ke votes. */
+  doubt?: string[];
   updatedAt?: TS;
 }
 
