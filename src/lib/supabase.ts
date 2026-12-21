@@ -102,6 +102,7 @@ export function mapEvent(r: Row) {
     activeCategoryId: (r.active_category_id as string | null) ?? null,
     activeRoundId: (r.active_round_id as string | null) ?? null,
     pointsTable: (r.points_table as number[] | null) ?? undefined,
+    printWatermark: (r.watermark_text as string | null) ?? undefined,
     date: (r.date as string | null) ?? undefined,
     location: (r.location as string | null) ?? undefined,
     description: (r.description as string | null) ?? undefined,

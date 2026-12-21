@@ -26,6 +26,8 @@ export interface EventDoc {
   autoAdvance?: boolean;
   /** Keputusan seri di garis kuota untuk mode otomatis: "all" = loloskan semua yang seri. */
   autoTieResolution?: "all" | "eliminate";
+  /** Teks watermark diagonal pada laporan cetak (kosong = nama event). */
+  printWatermark?: string;
   createdAt?: TS;
 }
 

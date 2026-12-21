@@ -25,6 +25,10 @@ export interface PrintReportMeta {
   rows: (string | number)[][];
   /** Catatan kaki (mis. keterangan seri, aturan yang dipakai) */
   notes?: string[];
+  /** Teks watermark diagonal besar (bawaan: nama event). Diatur di tab Pengaturan. */
+  watermarkDiagonal?: string;
+  /** Nama juri utk blok tanda tangan basah di bawah dokumen (satu blok per juri). */
+  signatures?: string[];
 }
 
 const WATERMARK_DEFAULT = "I Gede Yudi Septian Permana, S.Or., M.Pd";
@@ -37,6 +41,8 @@ function esc(s: string | number | undefined | null): string {
 export function buildReportHtml(meta: PrintReportMeta): string {
   const now = new Date();
   const printedAt = now.toLocaleString("id-ID", { dateStyle: "long", timeStyle: "short" });
+  const wmText = (meta.watermarkDiagonal || meta.eventName || "").trim();
+  const wmSize = wmText.length > 42 ? "26pt" : wmText.length > 28 ? "34pt" : wmText.length > 18 ? "44pt" : "54pt";
   const head = [
     meta.eventDate ? `Tanggal: ${esc(meta.eventDate)}` : "",
     meta.eventLocation ? `Lokasi: ${esc(meta.eventLocation)}` : "",
@@ -64,10 +70,19 @@ export function buildReportHtml(meta: PrintReportMeta): string {
   .notes { margin-top: 10px; font-size: 10.5px; color: #374151; }
   .doc-footer { margin-top: 18px; border-top: 1px solid #9ca3af; padding-top: 6px; font-size: 10px; color: #4b5563; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .watermark-line { font-weight: 700; color: #111827; }
+  .wm-layer { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 0; opacity: .07; }
+  .wm-layer span { transform: rotate(-30deg); font-weight: 900; color: #1d4ed8; white-space: nowrap; text-transform: uppercase; letter-spacing: 2px; }
+  body > *:not(.wm-layer) { position: relative; z-index: 1; }
+  .sig-grid { margin-top: 30px; display: grid; grid-template-columns: repeat(auto-fit, minmax(42mm, 1fr)); gap: 16px 18px; page-break-inside: avoid; break-inside: avoid; }
+  .sig-cell { text-align: center; page-break-inside: avoid; break-inside: avoid; }
+  .sig-line { height: 56px; border-bottom: 1.4px solid #111827; }
+  .sig-label { margin-top: 4px; font-size: 9px; text-transform: uppercase; letter-spacing: .5px; color: #374151; }
+  .sig-name { margin-top: 2px; border-top: 1.4px solid #111827; padding: 4px 2px 0; font-size: 11px; font-weight: 800; color: #111827; }
   @media print { .no-print { display: none; } }
 </style>
 </head>
 <body>
+  ${wmText ? `<div class="wm-layer" aria-hidden="true"><span style="font-size:${wmSize}">${esc(wmText)}</span></div>` : ""}
   <div class="doc-header">
     <h1>Dancesport E-Judging &amp; Scrutineering</h1>
     <div class="sub">${esc(meta.eventName)}</div>
@@ -90,6 +105,9 @@ export function buildReportHtml(meta: PrintReportMeta): string {
     </tbody>
   </table>
   ${meta.notes && meta.notes.length ? `<div class="notes">${meta.notes.map((n) => `• ${esc(n)}`).join("<br>")}</div>` : ""}
+  ${meta.signatures && meta.signatures.length ? `<div class="sig-grid">
+    ${meta.signatures.map((n) => `<div class="sig-cell"><div class="sig-line"></div><div class="sig-label">Tanda Tangan Juri</div><div class="sig-name">${esc(n)}</div></div>`).join("")}
+  </div>` : ""}
   <div class="doc-footer">
     <span class="watermark-line">${esc(meta.watermark || WATERMARK_DEFAULT)}</span>
     <span>Dicetak: ${esc(printedAt)}</span>

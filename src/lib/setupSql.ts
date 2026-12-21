@@ -28,6 +28,7 @@ create table if not exists events (
   created_at timestamptz not null default now()
 );
 create unique index if not exists events_code_uidx on events (code);
+alter table events add column if not exists watermark_text text;
 
 create table if not exists admins (
   uid uuid primary key references auth.users on delete cascade,

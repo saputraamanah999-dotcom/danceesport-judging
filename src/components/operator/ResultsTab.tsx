@@ -11,6 +11,7 @@ import { useModal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
 import { compareBibs, compareParticipants } from "@/lib/normalize";
 import { friendlyError } from "@/lib/errors";
+import { buildZip, strToU8, downloadBlob, type ZipEntry } from "@/lib/zip";
 import type { EventDoc, PublishedDoc, RoundDoc, VoteDoc, CategoryDoc, ParticipantDoc, WithId } from "@/lib/types";
 
 export default function ResultsTab({ actor }: { actor: string }) {
@@ -208,6 +209,113 @@ export default function ResultsTab({ actor }: { actor: string }) {
     return rows;
   };
 
+  // ---------------- BAGIAN 2 (v4.0.9): BACKUP / DOWNLOAD SEMUA HASIL ----------------
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupProg, setBackupProg] = useState({ done: 0, total: 0 });
+
+  const sanitizeFile = (sv: string) => sv.replace(/[^\w\-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60);
+
+  /** Ambil seluruh data satu kategori (ronde + peserta + suara per ronde) dan
+   *  bangun CSV blok-per-ronde + fragmen JSON mentah. Suara diambil dengan
+   *  filter GANDA category_id + round_id (konsisten dgn perbaikan kebocoran). */
+  const buildCategoryBackup = async (c: WithId<CategoryDoc>) => {
+    const db = sb();
+    const [r, pa] = await Promise.all([
+      db.from("rounds").select("*").eq("category_id", c.id).order("index"),
+      db.from("participants").select("*").eq("category_id", c.id).eq("deleted", false).order("ord"),
+    ]);
+    if (r.error) throw new Error(sbErrorText(r.error));
+    if (pa.error) throw new Error(sbErrorText(pa.error));
+    const roundsL = ((r.data ?? []) as Record<string, unknown>[]).map(mapRound) as WithId<RoundDoc>[];
+    const partsL = ((pa.data ?? []) as Record<string, unknown>[]).map(mapParticipant) as WithId<ParticipantDoc>[];
+    const nameOf = (bib: string) => partsL.find((x) => x.bib === bib)?.name ?? bib;
+    const activeBibs = partsL.filter((x) => x.status === "active").map((x) => x.bib);
+    const now = new Date().toISOString();
+    const catDances = c.dances ?? [];
+    const votesByRound: Record<string, unknown[]> = {};
+    const lines: string[] = [
+      "BACKUP HASIL JURI",
+      `Event;${(event as WithId<EventDoc>)?.name ?? "-"}`,
+      `Kategori;${c.name}`,
+      `Diekspor;${now}`,
+      "",
+    ];
+    for (const rd of roundsL) {
+      const vo = await db.from("votes").select("*").eq("category_id", c.id).eq("round_id", rd.id);
+      if (vo.error) throw new Error(sbErrorText(vo.error));
+      const vs = ((vo.data ?? []) as Record<string, unknown>[]).map(mapVote) as WithId<VoteDoc>[];
+      votesByRound[String(rd.index)] = vs;
+      lines.push(`== RONDE ${rd.index} — ${rd.type} (${rd.status}) ==`);
+      lines.push("Peringkat;No. Dada;Nama;Nilai;Keterangan");
+      if (rd.type === "Final") {
+        const cells = vs.map((v) => ({ judgeId: v.judgeId, dance: v.dance, ranking: v.ranking ?? {} }));
+        let rows: { place: number; bibs: string[]; tied: boolean }[] = [];
+        if (vs.length > 0 && catDances.length === 1) {
+          const ranksByBib: Record<string, number[]> = {};
+          for (const b of activeBibs) ranksByBib[b] = [];
+          for (const v of cells) for (const b of activeBibs) { const pl = v.ranking?.[b]; if (typeof pl === "number") ranksByBib[b].push(pl); }
+          rows = computeRule10(ranksByBib, Object.values(ranksByBib)[0]?.length ?? 0) as typeof rows;
+        } else if (vs.length > 0) {
+          rows = computeRule11(cells, activeBibs) as typeof rows;
+        }
+        for (const rr of rows) for (const b of rr.bibs) lines.push(`${rr.place};${b};${nameOf(b)};;${rr.tied ? "SERI" : ""}`);
+      } else {
+        const cells = vs.map((v) => ({ judgeId: v.judgeId, dance: v.dance, recall: v.recall ?? [] }));
+        const rows = vs.length > 0 ? computeRecallResults(cells, activeBibs) : [];
+        for (const rr of rows) lines.push(`;${rr.bib};${nameOf(rr.bib)};${rr.marks};tanda recall`);
+      }
+      lines.push("");
+      lines.push(`== KIRIMAN JURI — RONDE ${rd.index} ==`);
+      lines.push("Juri;Dance;Status;Recall / Ranking;Waktu");
+      for (const v of vs) {
+        const detail = v.ranking && Object.keys(v.ranking).length > 0
+          ? Object.entries(v.ranking).sort((a, b) => a[1] - b[1]).map(([b, pl]) => `${b}=${pl}`).join(" ")
+          : (v.recall ?? []).join(",");
+        const upd = (v as unknown as { submittedAt?: string }).submittedAt ?? "";
+        lines.push(`${judgeName(v.judgeId)};${v.dance};${v.locked ? "TERKUNCI" : "draft"};${detail};${upd}`);
+      }
+      lines.push("");
+    }
+    const csv = "\uFEFF" + lines.join("\n");
+    const raw = { category: c, rounds: roundsL, participants: partsL, votes_by_round: votesByRound, exported_at: now };
+    return { csv, raw };
+  };
+
+  const doBackup = async (mode: "all" | "cat") => {
+    if (backupBusy) return;
+    const cats = mode === "all" ? categories : (cat ? [cat] : []);
+    if (cats.length === 0) { toast("warn", "Pilih kategori dulu untuk backup ini"); return; }
+    setBackupBusy(true);
+    setBackupProg({ done: 0, total: cats.length });
+    try {
+      const entries: ZipEntry[] = [];
+      const rawCats: unknown[] = [];
+      for (let i = 0; i < cats.length; i++) {
+        const { csv, raw } = await buildCategoryBackup(cats[i]);
+        entries.push({ name: `${String(i + 1).padStart(2, "0")}_${sanitizeFile(cats[i].name)}.csv`, data: strToU8(csv) });
+        rawCats.push(raw);
+        setBackupProg({ done: i + 1, total: cats.length });
+      }
+      const rawAll: Record<string, unknown> = {
+        event: event,
+        judges,
+        exported_at: new Date().toISOString(),
+        categories: rawCats,
+      };
+      entries.push({ name: "backup-mentah.json", data: strToU8(JSON.stringify(rawAll, null, 2)) });
+      const d = new Date();
+      const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}_${String(d.getHours()).padStart(2, "0")}${String(d.getMinutes()).padStart(2, "0")}`;
+      const fname = `backup-hasil-juri_${sanitizeFile((event as WithId<EventDoc>)?.name ?? "event")}_${stamp}.zip`;
+      const blob = new Blob([buildZip(entries).buffer as ArrayBuffer], { type: "application/zip" });
+      downloadBlob(fname, blob);
+      toast("success", `Backup selesai: ${cats.length} kategori terkemas di ${fname}`);
+    } catch (e) {
+      toast("error", `Backup gagal: ${friendlyError(e)}`);
+    }
+    setBackupBusy(false);
+    setBackupProg({ done: 0, total: 0 });
+  };
+
   const doExportCsv = () => {
     downloadText(`hasil_${cat?.name ?? "kategori"}_${round?.type ?? "ronde"}.csv`.replace(/\s+/g, "_"), buildCsv(buildResultRowsForCsv()));
     toast("success", "CSV diunduh");
@@ -230,6 +338,14 @@ export default function ResultsTab({ actor }: { actor: string }) {
     notes,
   });
 
+  // BAGIAN 3 (v4.0.9): blok tanda tangan = juri yang MENILAI kategori+ronde ini
+  // (fallback: semua juri aktif). Watermark diagonal = teks Pengaturan, fallback nama event.
+  const signatureJudges = useMemo(() => {
+    const act = judges.filter((j) => j.active).sort((a, b) => a.order - b.order);
+    const voted = act.filter((j) => votes.some((v) => v.judgeId === j.id));
+    return (voted.length > 0 ? voted : act).map((j) => j.name);
+  }, [judges, votes]);
+
   const doPrintResults = () => {
     if (!round) return;
     const meta: PrintReportMeta = {
@@ -241,6 +357,8 @@ export default function ResultsTab({ actor }: { actor: string }) {
           ? ["Final satu dance: Skating System Rule 10; multi-dance: Rule 11 (total tempat + pemutus mayoritas)."]
           : ["Penyisihan s.d. Semi Final: peringkat = jumlah tanda recall dari seluruh juri."]
       ),
+      watermarkDiagonal: event?.printWatermark || event?.name,
+      signatures: signatureJudges,
       columns: round.type === "Final"
         ? ["Tempat", "No. Dada", "Nama", "Poin", "Ket."]
         : ["Posisi", "No. Dada", "Nama", "Tanda Recall"],
@@ -260,6 +378,8 @@ export default function ResultsTab({ actor }: { actor: string }) {
         [`Juri aktif: ${activeJudges.length}`, `Dance: ${dances.join(", ")}`],
         votes.length === 0 ? ["Belum ada kiriman juri pada ronde ini."] : ["Isi sel = dance yang dipilih (recall) juri untuk peserta tersebut."]
       ),
+      watermarkDiagonal: event?.printWatermark || event?.name,
+      signatures: signatureJudges,
       columns: ["No. Dada", "Nama", ...activeJudges.map((j) => j.name), "Total Tanda"],
       rows: activeBibs.map((b) => [
         b,
@@ -274,6 +394,7 @@ export default function ResultsTab({ actor }: { actor: string }) {
   const doPrintParticipants = () => {
     const meta: PrintReportMeta = {
       ...printMeta("DAFTAR PESERTA", cat?.name ?? "", [`Kategori: ${cat?.name ?? "-"}`, `Jumlah: ${catParticipants.length} peserta`]),
+      watermarkDiagonal: event?.printWatermark || event?.name,
       columns: ["No. Urut", "No. Dada", "Nama", "Status"],
       rows: [...catParticipants]
         .sort(compareParticipants)
@@ -344,6 +465,12 @@ export default function ResultsTab({ actor }: { actor: string }) {
           <button onClick={doPrintJudgeRecap} disabled={!round} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50 disabled:opacity-40">Cetak Rekap Juri</button>
           <button onClick={doPrintParticipants} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50">Cetak Daftar Peserta</button>
           <button onClick={doPublish} disabled={!round} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40">Publikasi</button>
+          <button onClick={() => void doBackup("all")} disabled={backupBusy} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40">
+            {backupBusy && backupProg.total > 0 ? `Mengemas ${backupProg.done}/${backupProg.total}…` : "Download Semua Hasil (ZIP)"}
+          </button>
+          <button onClick={() => void doBackup("cat")} disabled={backupBusy} className="rounded-lg border border-emerald-300 bg-white px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-50 disabled:opacity-40">
+            Backup Kategori Ini (ZIP)
+          </button>
           <button
             onClick={() => copyToClipboard(liveLink).then((ok) => toast(ok ? "success" : "warn", ok ? "Tautan layar publik disalin" : "Tidak bisa menyalin otomatis"))}
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50"
@@ -352,6 +479,18 @@ export default function ResultsTab({ actor }: { actor: string }) {
           </button>
         </div>
       </section>
+
+      {backupBusy && backupProg.total > 0 && (
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-3 no-print">
+          <div className="flex items-center justify-between text-xs font-extrabold text-emerald-800">
+            <span>Mengemas backup… {backupProg.done}/{backupProg.total} kategori</span>
+            <span>{Math.round((backupProg.done / backupProg.total) * 100)}%</span>
+          </div>
+          <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-white">
+            <div className="h-full rounded-full bg-emerald-600 transition-all" style={{ width: `${Math.round((backupProg.done / backupProg.total) * 100)}%` }} />
+          </div>
+        </div>
+      )}
 
       {/* Tabel hasil */}
       {catLoading && (

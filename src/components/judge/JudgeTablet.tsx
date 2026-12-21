@@ -16,6 +16,7 @@ import { useToast } from "@/components/Toast";
 import { useModal } from "@/components/Modal";
 import { useFullscreen, useWakeLock } from "@/hooks/useWakeLock";
 import { compareParticipants } from "@/lib/normalize";
+import { applyRankPick, removeRankAt, dragRankTo } from "@/lib/rankSwap";
 import type { JudgeDoc, WithId } from "@/lib/types";
 
 interface Props {
@@ -216,24 +217,70 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     setRankPickerBib(bib);
   };
 
+  // V4.0.9 TAP-SWAP: peringkat milik peserta lain LANGSUNG DITUKAR tanpa perlu
+  // hapus dulu (permintaan Pak Yudi 21/12). Logika di src/lib/rankSwap.ts (murni + unit test).
   const assignRank = (bib: string, r: number) => {
     if (locked || needConfirm || takenOver || notMyCategory) return;
-    const next = { ...ranking };
-    next[bib] = r;
+    const owner = Object.entries(ranking).find(([b, rr]) => b !== bib && rr === r);
+    const next = applyRankPick(ranking, bib, r);
+    setRanking(next);
+    dirtyRef.current = true;
+    persist({ recall: [...recall], ranking: next });
+    setRankPickerBib(null);
+    flashSwap(bib, owner ? owner[0] : bib);
+    if (owner) toast("success", `Peringkat ${r} DITUKAR: No. ${bib} ↔ No. ${owner[0]}`);
+  };
+
+  const removeRank = (bib: string) => {
+    if (locked || needConfirm || takenOver || notMyCategory) return;
+    const next = removeRankAt(ranking, bib);
     setRanking(next);
     dirtyRef.current = true;
     persist({ recall: [...recall], ranking: next });
     setRankPickerBib(null);
   };
 
-  const removeRank = (bib: string) => {
-    if (locked || needConfirm || takenOver || notMyCategory) return;
-    const next = { ...ranking };
-    delete next[bib];
-    setRanking(next);
-    dirtyRef.current = true;
-    persist({ recall: [...recall], ranking: next });
-    setRankPickerBib(null);
+  // V4.0.9 GESER: tekan-lama (~0,6 dtk) kartu peserta berperingkat lalu ketuk kartu
+  // tujuan — posisi terisi = bertukar, posisi kosong = pindah. Logika sama dgn tap-swap.
+  const [dragFrom, setDragFrom] = useState<string | null>(null);
+  const [flashBibs, setFlashBibs] = useState<string[]>([]);
+  const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flashSwap = (a: string, b: string) => {
+    setFlashBibs([a, b]);
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+    flashTimer.current = setTimeout(() => setFlashBibs([]), 800);
+  };
+
+  const startPress = (bib: string) => {
+    if (!isFinal || locked || needConfirm || takenOver || notMyCategory || roundClosed) return;
+    if (typeof ranking[bib] !== "number") return;
+    pressTimer.current = setTimeout(() => {
+      setDragFrom(bib);
+      if (typeof navigator !== "undefined" && navigator.vibrate) navigator.vibrate(60);
+    }, 600);
+  };
+  const endPress = () => {
+    if (pressTimer.current) { clearTimeout(pressTimer.current); pressTimer.current = null; }
+  };
+
+  const handleCardTap = (bib: string) => {
+    if (!isFinal) { tapRecall(bib); return; }
+    if (dragFrom) {
+      if (dragFrom === bib) { setDragFrom(null); return; }
+      const next = dragRankTo(ranking, dragFrom, bib);
+      if (next !== ranking) {
+        setRanking(next);
+        dirtyRef.current = true;
+        persist({ recall: [...recall], ranking: next });
+        flashSwap(dragFrom, bib);
+        toast("success", `Peringkat ${ranking[dragFrom]} digeser ke No. ${bib}`);
+      }
+      setDragFrom(null);
+      return;
+    }
+    tapRank(bib);
   };
 
   const clearDance = async () => {
@@ -412,14 +459,24 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
         <div className="grid grid-cols-3 gap-3 sm:grid-cols-4">
           {sortedParts.map((p) => {
             const picked = isFinal ? !!ranking[p.bib] : recall.has(p.bib);
+            const flashing = flashBibs.includes(p.bib);
+            const isDragSrc = dragFrom === p.bib;
+            const isDragTarget = !!dragFrom && !isDragSrc;
             return (
               <button
                 key={p.id}
-                onClick={() => (isFinal ? tapRank(p.bib) : tapRecall(p.bib))}
+                onClick={() => handleCardTap(p.bib)}
+                onPointerDown={() => startPress(p.bib)}
+                onPointerUp={endPress}
+                onPointerLeave={endPress}
+                onPointerCancel={endPress}
+                onContextMenu={(e) => e.preventDefault()}
                 disabled={locked || needConfirm || roundClosed || takenOver || notMyCategory}
-                className={`flex min-h-[96px] flex-col items-center justify-center rounded-2xl border-[2.5px] px-2 py-3 transition active:scale-95 disabled:opacity-50 ${
+                className={`flex min-h-[96px] select-none flex-col items-center justify-center rounded-2xl border-[2.5px] px-2 py-3 transition active:scale-95 disabled:opacity-50 ${
                   picked ? "border-emerald-500 bg-emerald-50 text-emerald-800 shadow-md" : "border-slate-300 bg-white text-slate-700"
-                }`}
+                } ${flashing ? "ring-4 ring-emerald-400 animate-pulse" : ""} ${
+                  isDragSrc ? "scale-105 border-amber-500 ring-4 ring-amber-400 bg-amber-50" : ""
+                } ${isDragTarget && picked ? "border-amber-300 ring-2 ring-amber-200" : ""}`}
               >
                 <span className="text-3xl font-extrabold tracking-tight">{p.bib}</span>
                 {isFinal && ranking[p.bib] ? (
@@ -438,7 +495,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
         )}
         {isFinal ? (
           <p className="mt-3 text-center text-xs text-slate-500">
-            <b>Penilaian akhir pakai PERINGKAT</b>: ketuk peserta → pilih tombol peringkat <b>1, 2, 3, … {sortedParts.length}</b>. Setiap peserta wajib punya satu peringkat sebelum Kirim.
+            <b>Penilaian akhir pakai PERINGKAT</b> — ketuk peserta → pilih peringkat. Peringkat milik peserta lain <b>langsung DITUKAR</b> saat ditap (tanpa perlu hapus dulu). Bisa juga: <b>tekan-lama</b> kartu peserta berperingkat → ketuk kartu lain untuk menukar posisi. Setiap peserta wajib punya satu peringkat sebelum Kirim.
           </p>
         ) : (
           <p className="mt-3 text-center text-xs text-slate-500">
@@ -479,18 +536,17 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
                     <button
                       key={r}
                       onClick={() => assignRank(target.bib, r)}
-                      disabled={taken}
                       className={`flex min-h-[72px] flex-col items-center justify-center rounded-2xl border-[2.5px] text-xl font-extrabold transition active:scale-95 ${
                         isMine
                           ? "border-emerald-500 bg-emerald-500 text-white shadow-md"
                           : taken
-                            ? "border-slate-200 bg-slate-100 text-slate-400"
+                            ? "border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100"
                             : "border-brand-300 bg-white text-brand-700 hover:bg-brand-50"
                       }`}
                     >
                       {r}
                       {isMine && <span className="text-[10px] font-bold uppercase">peringkat ini</span>}
-                      {taken && <span className="text-[10px] font-bold">dipakai no. {owner![0]}</span>}
+                      {taken && <span className="text-[10px] font-bold leading-tight">dipakai no. {owner![0]}<br />tap = tukar</span>}
                     </button>
                   );
                 })}

@@ -23,6 +23,8 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
   const [curPass, setCurPass] = useState("");
   const [newPass2, setNewPass2] = useState("");
   const [points, setPoints] = useState<number[]>([7, 5, 4, 3, 2, 1]);
+  const [wm, setWm] = useState(event?.printWatermark ?? "");
+  useEffect(() => { setWm(event?.printWatermark ?? ""); }, [event?.printWatermark]);
 
   useEffect(() => {
     if (event?.pointsTable?.length) setPoints(event.pointsTable);
@@ -48,6 +50,15 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
       toast("success", "Password operator diganti");
     } catch (e) {
       toast("error", (e as Error).message);
+    }
+  };
+
+  const doSaveWatermark = async () => {
+    try {
+      await updateEvent(actor, eventId, { watermark_text: wm.trim() });
+      toast("success", "Watermark cetak disimpan (kosong = nama event)");
+    } catch (e) {
+      toast("error", friendlyError(e));
     }
   };
 
@@ -86,6 +97,25 @@ export default function SettingsTab({ actor, eventId }: { actor: string; eventId
           terdaftar di Supabase. Untuk menambah/menghapus operator, lakukan lewat <b>Supabase Dashboard →
           Authentication → Users</b> dan tabel <code className="rounded bg-slate-100 px-1 font-mono text-xs">admins</code>.
         </p>
+      </section>
+
+      {/* Watermark cetak */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
+        <h2 className="text-base font-extrabold text-slate-900">Watermark Cetak</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          Teks diagonal transparan pada semua laporan cetak (Hasil A4/PDF, Rekap Juri, Daftar Peserta). Kosongkan untuk memakai nama event.
+        </p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <input
+            value={wm}
+            onChange={(e) => setWm(e.target.value)}
+            placeholder="mis. Dewata Open 2026"
+            className="min-w-[240px] flex-1 rounded-xl border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-brand-600"
+          />
+          <button onClick={doSaveWatermark} className="rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-extrabold text-white hover:bg-brand-700">
+            Simpan Watermark
+          </button>
+        </div>
       </section>
 
       {/* Tabel poin */}

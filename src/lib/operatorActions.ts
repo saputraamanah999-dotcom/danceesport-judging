@@ -65,7 +65,7 @@ export async function createEvent(
 export async function updateEvent(
   actor: string,
   eventId: string,
-  patch: { name?: string; status?: EventStatus; pointsTable?: number[]; date?: string; location?: string; description?: string; pinRequired?: boolean }
+  patch: { name?: string; status?: EventStatus; pointsTable?: number[]; date?: string; location?: string; description?: string; pinRequired?: boolean; watermark_text?: string }
 ) {
   const row: Record<string, unknown> = { ...patch };
   const { error } = await sb().from("events").update(row).eq("id", eventId);
