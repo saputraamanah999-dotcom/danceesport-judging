@@ -97,6 +97,8 @@ export interface RoundDoc {
 
 /** Draft pilihan juri (autosave). Id sintesis: {judgeId}_{dance} */
 export interface VoteDraftDoc {
+  /** v4.1.2: eksplisit — guard anti kebocoran data antar ronde saat ganti ronde. */
+  roundId: string;
   judgeId: string;
   dance: string;
   recall: string[];
@@ -108,6 +110,8 @@ export interface VoteDraftDoc {
 
 /** Suara terkirim (locked). */
 export interface VoteDoc {
+  /** v4.1.2: eksplisit — guard anti kebocoran data antar ronde saat ganti ronde. */
+  roundId: string;
   judgeId: string;
   dance: string;
   recall: string[];

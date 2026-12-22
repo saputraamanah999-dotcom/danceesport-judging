@@ -16,7 +16,7 @@ import { useToast } from "@/components/Toast";
 import { useModal } from "@/components/Modal";
 import { useFullscreen, useWakeLock } from "@/hooks/useWakeLock";
 import { compareParticipants } from "@/lib/normalize";
-import { applyRankPick, removeRankAt, dragRankTo } from "@/lib/rankSwap";
+import { applyRankPick, removeRankAt, dragRankTo, moveRankTo } from "@/lib/rankSwap";
 import { tapRecallBib, tapDoubtBib, swapDoubtWithSelected } from "@/lib/recallFlow";
 import type { JudgeDoc, WithId } from "@/lib/types";
 
@@ -84,15 +84,19 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     () => participants.filter((p) => p.status === "active").sort(compareParticipants),
     [participants]
   );
-  const vote = votes.find((v) => v.dance === dance);
+  // v4.1.2: suara & draft HANYA milik ronde aktif — melindungi dari jendela race
+  // saat operator ganti ronde (data ronde lama sesaat masih ada di state context).
+  const roundVotes = useMemo(() => votes.filter((v) => v.roundId === roundId), [votes, roundId]);
+  const roundDrafts = useMemo(() => drafts.filter((d) => d.roundId === roundId), [drafts, roundId]);
+  const vote = roundVotes.find((v) => v.dance === dance);
   const locked = !!vote?.locked;
-  const remoteDraft = drafts.find((d) => d.id === `${judgeId}_${dance}`);
+  const remoteDraft = roundDrafts.find((d) => d.id === `${judgeId}_${dance}`);
 
   // Pilih dansa default: yang belum terkirim pertama
   useEffect(() => {
     if (dances.length === 0) return;
     if (!dances.includes(dance)) {
-      const firstUnsent = dances.find((d) => !votes.some((v) => v.dance === d && v.locked)) ?? dances[0];
+      const firstUnsent = dances.find((d) => !roundVotes.some((v) => v.dance === d && v.locked)) ?? dances[0];
       setDance(firstUnsent);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -108,8 +112,13 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     setRestoredMsg(null);
     setRecall(new Set());
     setRanking({});
+    setDoubt(new Set());
+    setRaguMode(false);
+    setSwapSrc(null);
+    setLadderSrc(null);
+    setDragFrom(null);
     if (!roundId || !dance || !judgeId || !isClient) return;
-    const lockedVote = votes.find((v) => v.dance === dance && v.locked);
+    const lockedVote = roundVotes.find((v) => v.dance === dance && v.locked);
     if (lockedVote) {
       // dansa ini sudah terkirim: tampilkan isi suara terkunci (hanya baca)
       setRecall(new Set(lockedVote.recall ?? []));
@@ -121,7 +130,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     (async () => {
       const local = await restoreDraft(eventId, roundId, judgeId, dance);
       if (!alive) return;
-      const hasRemote = votes.some((v) => v.dance === dance) || drafts.some((d) => d.id === `${judgeId}_${dance}`);
+      const hasRemote = roundVotes.some((v) => v.dance === dance) || roundDrafts.some((d) => d.id === `${judgeId}_${dance}`);
       if (local && !hasRemote) {
         const count = isFinal ? Object.keys(local.ranking ?? {}).length : (local.recall ?? []).length;
         setRestoredMsg(`Dipulihkan: ${count} peserta dipulihkan dari perangkat ini`);
@@ -139,10 +148,10 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
 
   // Bila suara terkunci untuk dansa ini datang belakangan (listener votes selesai
   // setelah mount), tampilkan isinya selama perangkat tidak sedang menyunting.
-  const lockedVoteTs = votes.find((v) => v.dance === dance && v.locked)?.submittedAt?.seconds ?? 0;
+  const lockedVoteTs = roundVotes.find((v) => v.dance === dance && v.locked)?.submittedAt?.seconds ?? 0;
   useEffect(() => {
     if (dirtyRef.current) return;
-    const lockedVote = votes.find((v) => v.dance === dance && v.locked);
+    const lockedVote = roundVotes.find((v) => v.dance === dance && v.locked);
     if (!lockedVote) return;
     setRecall(new Set(lockedVote.recall ?? []));
     setRanking(lockedVote.ranking ?? {});
@@ -322,6 +331,41 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     tapRank(bib);
   };
 
+  // ---- v4.1.2: GESER NAIK/TURUN langsung dari tangga Urutan Peringkat ----
+  // Tombol ▲▼ per baris = naik/turun satu posisi; ketuk baris sumber → ketuk
+  // baris tujuan (terisi = TUKAR, kosong = PINDAH); hasil tekan-lama kartu
+  // (dragFrom) juga bisa dijatuhkan ke baris tangga. Logika: moveRankTo().
+  const [ladderSrc, setLadderSrc] = useState<string | null>(null);
+
+  const moveRankRow = (fromBib: string, targetRank: number) => {
+    if (locked || needConfirm || takenOver || notMyCategory || roundClosed) return;
+    const srcRank = ranking[fromBib];
+    const next = moveRankTo(ranking, fromBib, targetRank, sortedParts.length);
+    if (next === ranking) { setLadderSrc(null); return; }
+    const owner = Object.entries(ranking).find(([b, rr]) => b !== fromBib && rr === targetRank);
+    setRanking(next);
+    dirtyRef.current = true;
+    persist({ recall: [...recall], ranking: next });
+    flashSwap(fromBib, owner ? owner[0] : fromBib);
+    setLadderSrc(null);
+    setDragFrom(null);
+    toast("success", owner ? `Tukar posisi: No. ${fromBib} ↔ No. ${owner[0]}` : `No. ${fromBib} pindah ke peringkat ${targetRank}`);
+  };
+
+  const handleLadderTap = (r: number, bib: string) => {
+    if (locked || needConfirm || takenOver || notMyCategory || roundClosed) return;
+    if (dragFrom) { moveRankRow(dragFrom, r); return; }
+    if (ladderSrc) {
+      if (ladderSrc === bib) { setLadderSrc(null); return; }
+      moveRankRow(ladderSrc, r);
+      return;
+    }
+    if (bib) {
+      setLadderSrc(bib);
+      toast("warn", `Pindah No. ${bib}: ketuk ▲▼, atau ketuk baris tujuan di tangga`);
+    }
+  };
+
   const clearDance = async () => {
     if (locked || needConfirm || takenOver || notMyCategory) return;
     const ok = await modal.confirm({ title: "Kosongkan pilihan dansa ini?", danger: true, confirmLabel: "Kosongkan" });
@@ -331,6 +375,8 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     setDoubt(new Set());
     setRaguMode(false);
     setSwapSrc(null);
+    setLadderSrc(null);
+    setDragFrom(null);
     dirtyRef.current = true;
     persist({ recall: [], ranking: {}, doubt: [] }, true);
     if (roundId && dance) void clearBackup(eventId, roundId, judgeId, dance);
@@ -359,7 +405,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
       await submitVote(eventId, activeCategory.id, roundId, judgeId, dance, data);
       toast("success", `Dansa ${dance} terkirim`);
       // Lanjut ke dansa berikutnya yang belum terkirim
-      const nextUnsent = dances.find((d) => d !== dance && !votes.some((v) => v.dance === d && v.locked));
+      const nextUnsent = dances.find((d) => d !== dance && !roundVotes.some((v) => v.dance === d && v.locked));
       if (nextUnsent) setDance(nextUnsent);
     } catch (e) {
       toast("error", `Gagal mengirim: ${friendlyError(e)}`);
@@ -367,7 +413,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
     }
   };
 
-  const submittedCount = dances.filter((d) => votes.some((v) => v.dance === d && v.locked)).length;
+  const submittedCount = dances.filter((d) => roundVotes.some((v) => v.dance === d && v.locked)).length;
 
   if (eventLoading) {
     return <div className="grid min-h-screen place-items-center text-slate-400">Memuat sesi lomba...</div>;
@@ -559,23 +605,67 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
                 <h3 className="text-sm font-extrabold text-slate-900">Urutan Peringkat</h3>
                 <span className="rounded-md bg-slate-800 px-1.5 py-0.5 text-[10px] font-black text-white">1 = teratas</span>
               </div>
-              {/* V4.1.1: tangga peringkat selalu VERTIKAL — peringkat 1 paling atas, urut ke bawah; nomor peringkat di samping kiri */}
+              {(ladderSrc || dragFrom) && (
+                <p className="mt-1.5 rounded-lg bg-amber-100 px-2 py-1.5 text-xs font-bold text-amber-900">
+                  {dragFrom
+                    ? `GESER dari kartu No. ${dragFrom}: ketuk baris tujuan di tangga ini`
+                    : `Pindah No. ${ladderSrc}: ketuk ▲▼ atau baris tujuan (isi = tukar, kosong = pindah)`}
+                </p>
+              )}
+              {/* V4.1.2: tangga VERTIKAL + langsung bisa digeser naik/turun —
+                  tombol ▲▼ per baris, atau ketuk baris sumber → ketuk baris tujuan
+                  (baris terisi = TUKAR, baris kosong = PINDAH). Hasil tekan-lama
+                  kartu juga bisa dilempar ke baris di sini. */}
               <div className="mt-2 flex flex-col gap-1.5">
                 {Array.from({ length: sortedParts.length }, (_, i) => i + 1).map((r) => {
                   const owner = sortedParts.find((x) => ranking[x.bib] === r) ?? null;
                   const bib = owner?.bib ?? "";
+                  const isSrc = !!bib && ladderSrc === bib;
+                  const dropAble = !!(ladderSrc || dragFrom);
+                  const interactive = !locked && !needConfirm && !roundClosed && !takenOver && !notMyCategory;
                   return (
-                    <div key={r} className={`flex items-center gap-2 rounded-lg border px-2 py-2 ${bib ? "border-emerald-300 bg-emerald-50" : "border-dashed border-slate-300 bg-slate-50"}`}>
+                    <div
+                      key={r}
+                      onClick={() => handleLadderTap(r, bib)}
+                      className={`flex items-center gap-2 rounded-lg border px-2 py-2 transition ${
+                        bib
+                          ? "border-emerald-300 bg-emerald-50"
+                          : dropAble
+                            ? "cursor-pointer border-dashed border-amber-400 bg-amber-50"
+                            : "border-dashed border-slate-300 bg-slate-50"
+                      } ${isSrc ? "border-amber-500 ring-4 ring-amber-400" : ""} ${interactive && bib ? "cursor-pointer" : ""}`}
+                    >
                       <span className="grid h-7 w-7 shrink-0 place-items-center rounded-md bg-slate-800 text-xs font-black text-white">{r}</span>
                       <span className={`text-base font-extrabold ${bib ? "text-slate-900" : "text-slate-300"}`}>{bib || "—"}</span>
                       {owner && <span className="min-w-0 flex-1 truncate text-[10px] font-semibold text-slate-500">{owner.name}</span>}
-                      {r < sortedParts.length && <span className={`shrink-0 text-sm font-bold ${bib ? "text-slate-400" : "text-slate-200"}`}>↓</span>}
+                      {bib ? (
+                        <span className="flex shrink-0 items-center gap-1">
+                          <button
+                            onClick={(e) => { e.stopPropagation(); moveRankRow(bib, r - 1); }}
+                            disabled={!interactive || r <= 1}
+                            className="grid h-8 w-8 place-items-center rounded-md border border-brand-200 bg-white text-sm font-black text-brand-700 transition active:scale-90 disabled:opacity-30"
+                            aria-label={`Naikkan No. ${bib} ke peringkat ${r - 1}`}
+                          >
+                            ▲
+                          </button>
+                          <button
+                            onClick={(e) => { e.stopPropagation(); moveRankRow(bib, r + 1); }}
+                            disabled={!interactive || r >= sortedParts.length}
+                            className="grid h-8 w-8 place-items-center rounded-md border border-brand-200 bg-white text-sm font-black text-brand-700 transition active:scale-90 disabled:opacity-30"
+                            aria-label={`Turunkan No. ${bib} ke peringkat ${r + 1}`}
+                          >
+                            ▼
+                          </button>
+                        </span>
+                      ) : (
+                        r < sortedParts.length && <span className="shrink-0 text-sm font-bold text-slate-200">↓</span>
+                      )}
                     </div>
                   );
                 })}
               </div>
               <p className="mt-2 text-[10px] font-semibold leading-snug text-slate-500">
-                Kotak mengikuti pilihan juri ini secara langsung (tap-swap &amp; geser). Tanpa data juri lain.
+                Naik/turun: ketuk ▲▼ di baris, atau ketuk baris → ketuk baris tujuan. Tanpa data juri lain.
               </p>
             </div>
           ) : (
@@ -615,7 +705,7 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
         </div>
         {isFinal ? (
           <p className="mt-3 text-center text-xs text-slate-500">
-            <b>Penilaian akhir pakai PERINGKAT</b> — ketuk peserta → pilih peringkat. Peringkat milik peserta lain <b>langsung DITUKAR</b> saat ditap (tanpa perlu hapus dulu). Bisa juga: <b>tekan-lama</b> kartu peserta berperingkat → ketuk kartu lain untuk menukar posisi. Setiap peserta wajib punya satu peringkat sebelum Kirim.
+            <b>Penilaian akhir pakai PERINGKAT</b> — ketuk peserta → pilih peringkat. Peringkat milik peserta lain <b>langsung DITUKAR</b> saat ditap (tanpa perlu hapus dulu). Bisa juga: <b>tekan-lama</b> kartu peserta berperingkat → ketuk kartu lain untuk menukar posisi, atau <b>geser langsung di tangga kanan/bawah</b> (tombol ▲▼ naik-turun, atau ketuk baris → ketuk baris tujuan). Setiap peserta wajib punya satu peringkat sebelum Kirim.
           </p>
         ) : (
           <p className="mt-3 text-center text-xs text-slate-500">

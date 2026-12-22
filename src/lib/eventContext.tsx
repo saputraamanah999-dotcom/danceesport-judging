@@ -303,8 +303,13 @@ export function EventProvider({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [eventId, scope, judgeId]);
 
-  // Ronde/kategori aktif berganti -> muat ulang data scope baru
+  // Ronde/kategori aktif berganti -> muat ulang data scope baru.
+  // v4.1.2: KOSONGKAN votes/drafts DULU — tanpa ini, data ronde lama masih di state
+  // sesaat (fetch asinkron) dan layar juri bisa mengadopsi pilihan ronde sebelumnya
+  // (bug "8/6 dipilih" saat masuk ronde berikutnya).
   useEffect(() => {
+    setVotes([]);
+    setDrafts([]);
     void fetchParticipants();
     void fetchRounds();
     void fetchVotes();

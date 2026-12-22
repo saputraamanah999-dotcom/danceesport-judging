@@ -50,3 +50,20 @@ export function dragRankTo(
   if (typeof src !== "number" || fromBib === toBib) return ranking;
   return applyRankPick(ranking, toBib, src);
 }
+
+/** v4.1.2: geser peringkat NAIK/TURUN dari tangga Urutan Peringkat (tombol ▲▼
+ *  atau ketuk baris tujuan). Peringkat sumber wajib sudah ada; targetRank di luar
+ *  1..slotCount -> tanpa perubahan. Target terisi -> TUKAR posisi; kosong -> PINDAH
+ *  (slot lama menjadi kosong). Murni, tidak mengubah input. */
+export function moveRankTo(
+  ranking: Record<string, number>,
+  bib: string,
+  targetRank: number,
+  slotCount: number
+): Record<string, number> {
+  const src = ranking[bib];
+  if (typeof src !== "number") return ranking;
+  if (targetRank === src) return ranking;
+  if (!Number.isInteger(targetRank) || targetRank < 1 || targetRank > slotCount) return ranking;
+  return applyRankPick(ranking, bib, targetRank);
+}

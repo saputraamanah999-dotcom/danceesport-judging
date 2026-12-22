@@ -183,6 +183,7 @@ export function mapRound(r: Row) {
 export function mapVote(r: Row) {
   return {
     id: String(r.id),
+    roundId: String(r.round_id ?? ""),
     judgeId: String(r.judge_id ?? ""),
     dance: String(r.dance ?? ""),
     recall: (r.recall as string[] | null) ?? [],
@@ -192,11 +193,12 @@ export function mapVote(r: Row) {
   };
 }
 
-export function mapDraft(r: Row): { id: string; judgeId: string; dance: string; recall: string[]; ranking: Record<string, number>; doubt: string[]; updatedAt?: TS } {
+export function mapDraft(r: Row): { id: string; roundId: string; judgeId: string; dance: string; recall: string[]; ranking: Record<string, number>; doubt: string[]; updatedAt?: TS } {
   const judgeId = String(r.judge_id ?? "");
   const dance = String(r.dance ?? "");
   return {
     id: `${judgeId}_${dance}`,
+    roundId: String(r.round_id ?? ""),
     judgeId,
     dance,
     recall: (r.recall as string[] | null) ?? [],
