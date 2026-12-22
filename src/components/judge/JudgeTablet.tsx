@@ -559,14 +559,17 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
                 <h3 className="text-sm font-extrabold text-slate-900">Urutan Peringkat</h3>
                 <span className="rounded-md bg-slate-800 px-1.5 py-0.5 text-[10px] font-black text-white">1 = teratas</span>
               </div>
-              <div className="mt-2 flex flex-wrap gap-1.5 lg:flex-col lg:flex-nowrap">
+              {/* V4.1.1: tangga peringkat selalu VERTIKAL — peringkat 1 paling atas, urut ke bawah; nomor peringkat di samping kiri */}
+              <div className="mt-2 flex flex-col gap-1.5">
                 {Array.from({ length: sortedParts.length }, (_, i) => i + 1).map((r) => {
-                  const bib = sortedParts.find((x) => ranking[x.bib] === r)?.bib ?? "";
+                  const owner = sortedParts.find((x) => ranking[x.bib] === r) ?? null;
+                  const bib = owner?.bib ?? "";
                   return (
-                    <div key={r} className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 ${bib ? "border-emerald-300 bg-emerald-50" : "border-dashed border-slate-300 bg-slate-50"}`}>
-                      <span className="grid h-6 w-6 place-items-center rounded-md bg-slate-800 text-[11px] font-black text-white">{r}</span>
-                      <span className={`text-sm font-extrabold ${bib ? "text-slate-900" : "text-slate-300"}`}>{bib || "—"}</span>
-                      {r < sortedParts.length && <span className="hidden text-slate-400 lg:inline">↓</span>}
+                    <div key={r} className={`flex items-center gap-2 rounded-lg border px-2 py-2 ${bib ? "border-emerald-300 bg-emerald-50" : "border-dashed border-slate-300 bg-slate-50"}`}>
+                      <span className="grid h-7 w-7 shrink-0 place-items-center rounded-md bg-slate-800 text-xs font-black text-white">{r}</span>
+                      <span className={`text-base font-extrabold ${bib ? "text-slate-900" : "text-slate-300"}`}>{bib || "—"}</span>
+                      {owner && <span className="min-w-0 flex-1 truncate text-[10px] font-semibold text-slate-500">{owner.name}</span>}
+                      {r < sortedParts.length && <span className={`shrink-0 text-sm font-bold ${bib ? "text-slate-400" : "text-slate-200"}`}>↓</span>}
                     </div>
                   );
                 })}
