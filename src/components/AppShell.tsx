@@ -4,6 +4,7 @@ import { useEffect, type ReactNode } from "react";
 import { useAntiCopy } from "@/hooks/useAntiCopy";
 import { ToastProvider } from "./Toast";
 import { ModalProvider } from "./Modal";
+import { WatermarkFooter } from "./WatermarkFooter";
 
 export function AppShell({ children }: { children: ReactNode }) {
   useAntiCopy();
@@ -22,14 +23,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         <div className="flex min-h-screen flex-col">
           <div className="flex-1">{children}</div>
           {/* Watermark kredit (sama seperti aplikasi lama, di bagian bawah) */}
-          <footer className="no-print px-5 pb-7 pt-2 text-center text-[0.78rem] text-slate-500">
-            <span className="font-extrabold text-slate-600">
-              I Gede Yudi Septian Permana, S.Or., M.Pd
-            </span>
-            <span className="mx-1.5 opacity-50">&bull;</span>
-            <span>
-              Supabase Real-Time
-            </span>
+          <footer className="no-print px-5 pb-7 pt-2">
+            <WatermarkFooter />
           </footer>
         </div>
       </ModalProvider>

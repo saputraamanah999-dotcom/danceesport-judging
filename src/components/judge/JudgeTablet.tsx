@@ -18,6 +18,7 @@ import { useFullscreen, useWakeLock } from "@/hooks/useWakeLock";
 import { compareParticipants } from "@/lib/normalize";
 import { applyRankPick, removeRankAt, dragRankTo, moveRankTo } from "@/lib/rankSwap";
 import { tapRecallBib, tapDoubtBib, swapDoubtWithSelected } from "@/lib/recallFlow";
+import { WatermarkFooter } from "@/components/WatermarkFooter";
 import type { JudgeDoc, WithId } from "@/lib/types";
 
 interface Props {
@@ -796,6 +797,8 @@ function JudgeTabletInner({ eventId, judgeId, judgeName }: Props) {
             </button>
           </div>
         </div>
+        {/* v4.1.3: watermark kredit — selalu terlihat di bagian paling bawah layar juri */}
+        <WatermarkFooter compact className="border-t border-slate-100 bg-slate-50 px-3 py-1.5" />
       </div>
     </div>
   );

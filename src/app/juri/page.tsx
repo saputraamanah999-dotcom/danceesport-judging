@@ -13,6 +13,7 @@ import Link from "next/link";
 import { isClient, sb, sbErrorText } from "@/lib/supabase";
 import { loginJudge, lookupEventByCode, onAuth, type JudgePick } from "@/lib/judgeActions";
 import JudgeTablet from "@/components/judge/JudgeTablet";
+import { WatermarkFooter } from "@/components/WatermarkFooter";
 
 export default function JuriPage() {
   const [phase, setPhase] = useState<"loading" | "login" | "tablet">("loading");
@@ -122,7 +123,7 @@ export default function JuriPage() {
   const inactiveJudges = lookup?.judges.filter((j) => !j.active) ?? [];
 
   return (
-    <main className="min-h-screen bg-gradient-to-b from-emerald-800 to-emerald-700">
+    <main className="flex min-h-screen flex-col bg-gradient-to-b from-emerald-800 to-emerald-700">
       <header className="mx-auto flex max-w-5xl items-center justify-between px-4 py-4">
         <Link href="/" className="text-sm font-bold text-emerald-100 hover:text-white">
           ← Beranda
@@ -250,6 +251,9 @@ export default function JuriPage() {
           Sesi bertahan setelah refresh. Kalau tablet mati, pilihan pulih otomatis.
         </p>
       </div>
+
+      {/* v4.1.3: watermark kredit — bagian bawah halaman juri (sama seperti operator) */}
+      <WatermarkFooter tone="light" className="mt-auto px-4 pb-5 pt-2" />
     </main>
   );
 }
